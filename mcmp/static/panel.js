@@ -3,7 +3,12 @@
 const byId = (id) => document.getElementById(id);
 const settingsForm = byId("settings-form");
 const addressForm = byId("address-form");
-const userForm = byId("user-form");
+const createUserForm = byId("create-user-form");
+const usersList = byId("users-list");
+const resetUserForm = byId("reset-user-form");
+const resetUserDialog = byId("reset-user-dialog");
+const deleteUserForm = byId("delete-user-form");
+const deleteUserDialog = byId("delete-user-dialog");
 const adminOnly = document.querySelectorAll("[data-admin-only]");
 const recoverDialog = byId("recover-dialog");
 const recoverForm = byId("recover-form");
@@ -50,6 +55,7 @@ let refreshNumber = 0;
 let settingsDirty = false;
 let addressDirty = false;
 let signature = null;
+let usersSignature = null;
 let terminal = null;
 
 function feedback(id, message = "", error = false) {
@@ -224,9 +230,18 @@ function showLogin() {
   feedback("pair-feedback");
   feedback("enrollment-feedback");
   adminOnly.forEach((element) => { element.hidden = true; });
-  userForm.reset();
-  feedback("user-feedback");
+  clearUserManagement();
   if (recoverDialog.open) recoverDialog.close();
+}
+
+function clearUserManagement() {
+  createUserForm.reset();
+  resetUserForm.reset();
+  if (resetUserDialog.open) resetUserDialog.close();
+  if (deleteUserDialog.open) deleteUserDialog.close();
+  usersList.replaceChildren();
+  usersSignature = null;
+  feedback("users-feedback");
 }
 
 function fillAddress() {
@@ -239,11 +254,13 @@ function fillAddress() {
 
 function render(data) {
   const previousState = status?.state;
+  const previousRole = status?.role;
   status = data;
   csrf = data.csrf;
   const admin = data.role === "admin";
   adminOnly.forEach((element) => { element.hidden = !admin; });
   if (!admin && recoverDialog.open) recoverDialog.close();
+  if (!admin && previousRole === "admin") clearUserManagement();
   byId("loading").hidden = true;
   byId("login-panel").hidden = true;
   byId("dashboard").hidden = false;
@@ -291,11 +308,47 @@ function render(data) {
   if (admin) renderAdministration(data);
 }
 
+function userAction(label, account, operation) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.setAttribute("aria-label", `${label} de ${account.name}`);
+  const dialog = byId(`${operation}-user-dialog`);
+  const form = dialog.querySelector("form");
+  button.addEventListener("click", () => {
+    if (form.dataset.busy) return;
+    form.dataset.account = account.id;
+    byId(`${operation}-user-name`).textContent = account.name;
+    feedback(`${operation}-user-feedback`);
+    dialog.showModal();
+  });
+  return button;
+}
+
+function renderUsers(users) {
+  const newSignature = JSON.stringify(users);
+  if (usersSignature === newSignature) return;
+  usersSignature = newSignature;
+  byId("no-users").hidden = Boolean(users.length);
+  usersList.hidden = !users.length;
+  usersList.replaceChildren(...users.map((account) => {
+    const item = document.createElement("li");
+    const name = document.createElement("bdi");
+    const actions = document.createElement("div");
+    name.className = "user-name";
+    name.textContent = account.name;
+    actions.className = "actions";
+    actions.append(
+      userAction("Restablecer contraseña", account, "reset"),
+      userAction("Eliminar cuenta", account, "delete"),
+    );
+    item.append(name, actions);
+    return item;
+  }));
+}
+
 function renderAdministration(data) {
-  userForm.querySelector("button").textContent = data.user_configured ? "Cambiar contraseña" : "Crear cuenta";
-  byId("user-help").textContent = data.user_configured
-    ? "Cambiar la contraseña cerrará las sesiones abiertas de user."
-    : "Crea el acceso para iniciar, detener y leer la consola. Mínimo 12 caracteres.";
+  renderUsers(data.users);
   if (!settingsDirty) {
     for (const [name, value] of Object.entries(data.settings)) {
       const input = settingsForm.elements.namedItem(name);
@@ -471,15 +524,42 @@ function copy(button, source, messageId) {
 copy("copy-endpoint", "endpoint", "game-feedback");
 copy("copy-enrollment", "enrollment-code", "enrollment-feedback");
 
-action(userForm, "submit", "user-feedback", async () => {
-  const { password, confirmation } = userForm.elements;
+function confirmedPassword(form) {
+  const { password, confirmation } = form.elements;
   if (password.value !== confirmation.value) throw new Error("Las contraseñas no coinciden.");
-  const configured = status.user_configured;
-  await api("/accounts/user", "PUT", { password: password.value });
-  userForm.reset();
+  return password.value;
+}
+
+action(createUserForm, "submit", "users-feedback", async () => {
+  const name = createUserForm.elements.username.value.trim();
+  if (!name) throw new Error("Introduce un nombre de usuario.");
+  const account = await api("/accounts", "POST", { name, password: confirmedPassword(createUserForm) });
+  createUserForm.reset();
+  await refresh();
+  if (status?.role === "admin") feedback("users-feedback", `Cuenta ${account.name} creada.`);
+});
+
+byId("cancel-reset-user").addEventListener("click", () => resetUserDialog.close());
+byId("cancel-delete-user").addEventListener("click", () => deleteUserDialog.close());
+resetUserDialog.addEventListener("close", () => resetUserForm.reset());
+
+action(resetUserForm, "submit", "reset-user-feedback", async () => {
+  await api(`/accounts/${resetUserForm.dataset.account}/password`, "PUT", {
+    password: confirmedPassword(resetUserForm),
+  });
+  resetUserForm.reset();
+  resetUserDialog.close();
+  if (status?.role === "admin") feedback("users-feedback", "Contraseña actualizada.");
+});
+
+action(deleteUserForm, "submit", "delete-user-feedback", async () => {
+  const name = byId("delete-user-name").textContent;
+  await api(`/accounts/${deleteUserForm.dataset.account}`, "DELETE");
+  deleteUserDialog.close();
   await refresh();
   if (status?.role === "admin") {
-    feedback("user-feedback", configured ? "Contraseña actualizada." : "Cuenta user creada.");
+    feedback("users-feedback", `Cuenta ${name} eliminada.`);
+    createUserForm.elements.username.focus();
   }
 });
 

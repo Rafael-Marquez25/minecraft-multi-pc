@@ -46,8 +46,9 @@ cd minecraft-multi-pc
    pulsa **Detener y guardar**, espera a que se confirme la copia y cierra la
    terminal del script con `Ctrl+C`.
 
-Para probar también como `user`, crea la contraseña en **Cuenta user**. Abre
-otra sesión en una ventana privada y usa un código de vinculación nuevo.
+Para probar también con una cuenta de usuario, créala desde **Usuarios** en el
+panel de `admin`. Abre otra sesión en una ventana privada y usa un código de
+vinculación nuevo.
 
 Para actualizar una prueba existente, detén y guarda la partida, cierra el
 script y ejecuta estos comandos desde el mismo clon.
@@ -89,10 +90,10 @@ La prueba conserva su estado en `.local/local/`.
    SSH o desde un equipo de confianza e impórtala como autoridad en el
    navegador. Con la VPN conectada, abre <https://10.42.0.1:8443> o la URL
    interna configurada en Nginx y entra como
-   `admin`. En **Ajustes de la partida**, acepta y guarda la EULA. Si vas a
-   dar acceso a la cuenta `user`, crea su contraseña en **Cuenta user**.
+   `admin`. En **Ajustes de la partida**, acepta y guarda la EULA. Para dar
+   acceso a otros jugadores, crea sus cuentas en **Usuarios**.
 
-Una vez dentro, `admin` y `user` pueden descargar `minecraft-ca.pem` desde
+Una vez dentro, cualquier cuenta puede descargar `minecraft-ca.pem` desde
 **Este navegador → Certificado HTTPS**, incluso antes de vincular el PC.
 El agente usa ese PEM para conectarse al coordinador por la VPN. Si el
 navegador también usa la CA privada, importa el mismo archivo.
@@ -230,12 +231,28 @@ renuévalo con Certbot. El estado del coordinador queda en
 `.local/server/data/`. Al pasar de la IP al dominio, inicia sesión y vuelve
 a vincular el navegador una vez, porque las cookies se guardan por host.
 
+## Gestión de usuarios
+
+Entra como `admin` y abre **Usuarios**. Introduce un nombre único y una
+contraseña de al menos 12 caracteres. La persona podrá entrar al panel con
+esas credenciales, registrar y vincular su PC, iniciar, detener y guardar
+la partida compartida y leer su consola. Cada cuenta vincula el navegador
+con su PC mediante un código nuevo.
+
+- **Restablecer contraseña** cierra las sesiones de esa cuenta y conserva sus
+  vinculaciones.
+- **Eliminar cuenta** retira el acceso y borra sus vinculaciones. Los PCs
+  registrados, la partida compartida y las copias se conservan.
+
+Si ya existía la cuenta `user`, aparece en la lista tras actualizar y puede
+seguir usando su contraseña y sus vinculaciones.
+
 ## PC del usuario en Linux
 
 El script instala y arranca el agente en el PC que va a alojar la partida y
 lo conecta al coordinador que ya está funcionando en el servidor.
 
-1. Conecta el PC a la VPN, entra al panel como `user` o `admin` y descarga
+1. Conecta el PC a la VPN, entra al panel con tu cuenta y descarga
    `minecraft-ca.pem` desde **Este navegador → Certificado HTTPS**. Si el
    navegador usa la CA privada y aún no confía en ella, obtén la primera
    copia del administrador y luego impórtala.

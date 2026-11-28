@@ -9,10 +9,11 @@ from collections import defaultdict, deque
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Cookie, Depends, FastAPI, Query, Request, Response
+from fastapi import Path as PathParam
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -29,6 +30,7 @@ HERE = Path(__file__).parent
 SESSION_COOKIE = "__Host-mcmp-session"
 BROWSER_COOKIE = "__Host-mcmp-browser"
 USER_BROWSER_COOKIE = "__Host-mcmp-user-browser"
+AccountId = Annotated[int, PathParam(ge=1, le=2**63 - 1)]
 
 
 class Credentials(BaseModel):
@@ -38,6 +40,10 @@ class Credentials(BaseModel):
 
 class UserPassword(BaseModel):
     password: str = Field(min_length=12, max_length=256)
+
+
+class NewUser(UserPassword):
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[^\x00-\x1f\x7f]+$")
 
 
 class Code(BaseModel):
@@ -168,7 +174,11 @@ def create_app(
         return admin_session(row)
 
     def browser_cookie(row) -> str:
-        return BROWSER_COOKIE if row["role"] == "admin" else USER_BROWSER_COOKIE
+        if row["role"] == "admin":
+            return BROWSER_COOKIE
+        if row["name"] == "user":
+            return USER_BROWSER_COOKIE
+        return f'{USER_BROWSER_COOKIE}-{row["account"]}'
 
     def agent(request: Request):
         scheme, _, key = request.headers.get("Authorization", "").partition(" ")
@@ -242,6 +252,20 @@ def create_app(
         store.set_user_password(values.password)
         return {"ok": True}
 
+    @app.post(f"{API_PREFIX}/accounts", status_code=201)
+    def create_user(values: NewUser, row=Depends(admin_edit)):
+        return store.create_user(values.name, values.password)
+
+    @app.put(f"{API_PREFIX}/accounts/{{account_id}}/password")
+    def reset_user_password(account_id: AccountId, values: UserPassword, row=Depends(admin_edit)):
+        store.reset_user_password(account_id, values.password)
+        return {"ok": True}
+
+    @app.delete(f"{API_PREFIX}/accounts/{{account_id}}")
+    def delete_user(account_id: AccountId, row=Depends(admin_edit)):
+        store.delete_user(account_id)
+        return {"ok": True}
+
     @app.put(f"{API_PREFIX}/settings")
     def settings(values: Settings, row=Depends(admin_edit)):
         store.update_settings(values)
@@ -263,7 +287,8 @@ def create_app(
     def pair(request: Request, response: Response, values: Code, row=Depends(edit)):
         cookie = browser_cookie(row)
         browser = store.pair(
-            row["account"], request.cookies.get(cookie, ""), values.code, require_configured=row["role"] == "user",
+            row["account"], request.cookies.get(cookie, ""), values.code,
+            session_digest=row["digest"], require_configured=row["role"] == "user",
         )
         set_cookie(response, cookie, browser, BROWSER_AGE)
         return {"ok": True}

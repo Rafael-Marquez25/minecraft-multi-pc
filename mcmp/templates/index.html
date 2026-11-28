@@ -181,17 +181,19 @@
             <p id="network-feedback" class="feedback" role="status"></p>
           </section>
 
-          <section class="surface" aria-labelledby="user-title">
+          <section class="surface" aria-labelledby="users-title">
             <div class="section-heading">
-              <h2 id="user-title">Cuenta <code>user</code></h2>
-              <p id="user-help" class="muted"></p>
+              <h2 id="users-title">Usuarios</h2>
             </div>
-            <form id="user-form" class="stack" method="post">
-              <label>Nueva contraseña<input name="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+            <p id="no-users" class="muted" hidden>Aún no hay cuentas de usuario.</p>
+            <ul id="users-list" class="users-list" aria-label="Cuentas de usuario" hidden></ul>
+            <form id="create-user-form" class="stack" method="post">
+              <label>Nombre de usuario<input name="username" autocomplete="off" maxlength="64" spellcheck="false" required></label>
+              <label>Contraseña (mínimo 12 caracteres)<input name="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
               <label>Repite la contraseña<input name="confirmation" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
               <button>Crear cuenta</button>
-              <p id="user-feedback" class="feedback" role="status"></p>
             </form>
+            <p id="users-feedback" class="feedback" role="status"></p>
           </section>
         </div>
       </div>
@@ -208,6 +210,32 @@
         <button class="danger">Liberar reserva</button>
       </div>
       <p id="recover-feedback" class="feedback" role="status"></p>
+    </form>
+  </dialog>
+
+  <dialog id="reset-user-dialog" aria-labelledby="reset-user-title">
+    <form id="reset-user-form" class="stack" method="post">
+      <h2 id="reset-user-title">Restablecer contraseña</h2>
+      <p>Se cerrarán las sesiones de <strong id="reset-user-name" class="user-name"></strong>.</p>
+      <label>Nueva contraseña (mínimo 12 caracteres)<input name="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+      <label>Repite la contraseña<input name="confirmation" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label>
+      <div class="actions">
+        <button id="cancel-reset-user" type="button">Cancelar</button>
+        <button>Restablecer contraseña</button>
+      </div>
+      <p id="reset-user-feedback" class="feedback" role="status"></p>
+    </form>
+  </dialog>
+
+  <dialog id="delete-user-dialog" aria-labelledby="delete-user-title">
+    <form id="delete-user-form" class="stack" method="post">
+      <h2 id="delete-user-title">Eliminar cuenta</h2>
+      <p>Confirma que quieres eliminar la cuenta <strong id="delete-user-name" class="user-name"></strong> y sus vinculaciones.</p>
+      <div class="actions">
+        <button id="cancel-delete-user" type="button" autofocus>Cancelar</button>
+        <button class="danger">Eliminar cuenta</button>
+      </div>
+      <p id="delete-user-feedback" class="feedback" role="status"></p>
     </form>
   </dialog>
 </body>

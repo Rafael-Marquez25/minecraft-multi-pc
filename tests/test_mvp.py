@@ -1,11 +1,12 @@
 import hashlib
 import io
 import socket
+import sqlite3
 import subprocess
 import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 
@@ -16,7 +17,8 @@ from fastapi.testclient import TestClient
 from mcmp.minecraft import Minecraft, MinecraftError
 from mcmp.protocol import CONSOLE_PAGE, OFFLINE_AFTER, Job, token_digest
 from mcmp.snapshots import InvalidSnapshot, create_archive, inspect_archive
-from mcmp.web import create_app
+from mcmp.store import Problem
+from mcmp.web import SESSION_COOKIE, create_app
 
 NETWORK = IPv4Network("127.0.0.0/8")
 API = "/api/v1"
@@ -285,17 +287,19 @@ def test_user_can_play_and_read_console_but_cannot_manage_the_server(panel, tmp_
     agent = admin.post(f"{API}/agents/enroll", json={"code": code, "name": "PC de user"}).json()
     auth = {"Authorization": f'Bearer {agent["token"]}'}
     pairing = admin.post(f"{API}/agents/pairing-code", headers=auth).json()
-    path = f"{API}/accounts/user"
-    assert admin.put(path, json={"password": USER_PASSWORD}).status_code == 200
-    assert admin.get(f"{API}/status").json()["user_configured"] is True
+    path = f"{API}/accounts"
+    created = admin.post(path, json={"name": "alex", "password": USER_PASSWORD})
+    assert created.status_code == 201
+    account = created.json()
+    assert admin.get(f"{API}/status").json()["users"] == [account]
 
     with TestClient(app, base_url="https://testserver") as user:
-        sign_in(user, "user", USER_PASSWORD)
+        sign_in(user, "alex", USER_PASSWORD)
         state = user.get(f"{API}/status").json()
         assert state["role"] == "user"
         assert state["agents"] == []
         assert state["settings"] == {"version": settings["version"], "eula": True}
-        assert "network" not in state and "user_configured" not in state
+        assert "network" not in state and "user_configured" not in state and "users" not in state
         assert user.post(f"{API}/start").status_code == 409
         assert user.post(f"{API}/pair", json=pairing).status_code == 409
         address = f'{API}/agents/{agent["id"]}/address'
@@ -321,7 +325,10 @@ def test_user_can_play_and_read_console_but_cannot_manage_the_server(panel, tmp_
         command = admin.post(f"{run}/commands", json={"command": "list"})
         assert command.status_code == 202
         for method, route, body in [
-            ("PUT", path, {"password": PASSWORD}),
+            ("POST", path, {"name": "nueva", "password": PASSWORD}),
+            ("PUT", f'{path}/{account["id"]}/password', {"password": PASSWORD}),
+            ("DELETE", f'{path}/{account["id"]}', None),
+            ("PUT", f"{path}/user", {"password": PASSWORD}),
             ("PUT", f"{API}/settings", settings),
             ("PUT", address, {"address": "127.0.0.4"}),
             ("POST", f"{API}/enrollment-code", None),
@@ -371,6 +378,133 @@ def test_user_password_reset_keeps_pairings_separate_and_revokes_old_sessions(pa
         assert admin.get(f"{API}/status").json()["paired"] == host
         sign_in(admin, "user", PASSWORD)
         assert admin.get(f"{API}/status").json()["paired"] == host
+
+
+def test_named_users_keep_separate_pairings_in_the_same_browser(panel):
+    app, admin = panel
+    path = f"{API}/accounts"
+    names = ("Alex", "María")
+    hosts = [enroll(admin, name, f"127.0.0.{number}") for number, name in enumerate(names, start=2)]
+    for name in names:
+        created = admin.post(path, json={"name": name, "password": USER_PASSWORD, "role": "admin"})
+        assert created.status_code == 201
+        assert set(created.json()) == {"id", "name"}
+    status = admin.get(f"{API}/status").json()
+    assert [account["name"] for account in status["users"]] == list(names)
+
+    for name in ("admin", " Alex "):
+        assert admin.post(path, json={"name": name, "password": PASSWORD}).status_code == 409
+    for name in ("", "Alex\n", "A" * 65):
+        assert admin.post(path, json={"name": name, "password": USER_PASSWORD}).status_code == 422
+    assert admin.post(path, json={"name": "Clara", "password": "short"}).status_code == 422
+
+    with TestClient(app, base_url="https://testserver") as browser:
+        assert browser.post(path, json={"name": "Clara", "password": PASSWORD}).status_code == 401
+        for name, (_, auth) in zip(names, hosts):
+            sign_in(browser, name, USER_PASSWORD)
+            state = browser.get(f"{API}/status").json()
+            assert state["role"] == "user" and state["paired"] is None
+            pairing = admin.post(f"{API}/agents/pairing-code", headers=auth).json()
+            assert browser.post(f"{API}/pair", json=pairing).status_code == 200
+        for name, (host, _) in zip(names, hosts):
+            sign_in(browser, name, USER_PASSWORD)
+            state = browser.get(f"{API}/status").json()
+            assert state["paired"] == host
+            assert [agent["id"] for agent in state["agents"]] == [host]
+
+
+def test_reset_and_delete_only_affect_the_selected_user(panel):
+    app, admin = panel
+    store = app.state.store
+    configure(admin)
+    host, auth = enroll(admin, "PC compartido", "127.0.0.2")
+    path = f"{API}/accounts"
+    other_id = admin.post(path, json={"name": "Clara", "password": USER_PASSWORD}).json()["id"]
+    account_id = admin.post(path, json={"name": "Dani", "password": USER_PASSWORD}).json()["id"]
+    target = f"{path}/{account_id}"
+    admin_id = store.session(admin.cookies[SESSION_COOKIE])["account"]
+    assert admin.put(f"{path}/{admin_id}/password", json={"password": USER_PASSWORD}).status_code == 404
+    assert admin.delete(f"{path}/{admin_id}").status_code == 404
+    assert admin.put(f"{target}/password", json={"password": "short"}).status_code == 422
+    assert admin.put(f"{target}/password", json={"password": PASSWORD}, headers={"X-CSRF-Token": ""}).status_code == 403
+    assert admin.delete(target, headers={"X-CSRF-Token": ""}).status_code == 403
+
+    with TestClient(app, base_url="https://testserver") as other, TestClient(app, base_url="https://testserver") as user:
+        sign_in(other, "Clara", USER_PASSWORD)
+        sign_in(user, "Dani", USER_PASSWORD)
+        pairing = admin.post(f"{API}/agents/pairing-code", headers=auth).json()
+        assert user.post(f"{API}/pair", json=pairing).status_code == 200
+        run = user.post(f"{API}/start").json()["run_id"]
+        assert event(admin, run, auth, "claim").status_code == 200
+        assert event(admin, run, auth, "ready").status_code == 200
+
+        assert admin.put(f"{target}/password", json={"password": PASSWORD}).status_code == 200
+        assert user.get(f"{API}/status").status_code == 401
+        assert other.get(f"{API}/status").status_code == 200
+        assert user.post(f"{API}/login", json={"name": "Dani", "password": USER_PASSWORD}).status_code == 401
+        sign_in(user, "Dani", PASSWORD)
+        assert user.get(f"{API}/status").json()["paired"] == host
+
+        session = store.session(user.cookies[SESSION_COOKIE])
+        assert admin.delete(target).status_code == 200
+        assert admin.delete(target).status_code == 404
+        assert user.get(f"{API}/status").status_code == 401
+        assert user.post(f"{API}/login", json={"name": "Dani", "password": PASSWORD}).status_code == 401
+        assert other.get(f"{API}/status").json()["run"]["id"] == run
+        assert admin.get(f"{API}/status").json()["users"] == [{"id": other_id, "name": "Clara"}]
+        with store.connection() as db:
+            assert not db.execute("SELECT 1 FROM browsers WHERE account = ?", (account_id,)).fetchone()
+
+        recreated = admin.post(path, json={"name": "Dani", "password": PASSWORD})
+        assert recreated.status_code == 201 and recreated.json()["id"] != account_id
+        assert admin.put(f"{target}/password", json={"password": USER_PASSWORD}).status_code == 404
+        pairing = admin.post(f"{API}/agents/pairing-code", headers=auth).json()
+        with pytest.raises(Problem) as error:
+            store.pair(account_id, "", pairing["code"], session_digest=session["digest"], require_configured=True)
+        assert error.value.status == 401
+        sign_in(user, "Dani", PASSWORD)
+        assert user.get(f"{API}/status").json()["paired"] is None
+        assert user.post(f"{API}/pair", json=pairing).status_code == 200
+        assert other.post(f"{API}/runs/{run}/stop").status_code == 202
+
+
+def test_migrates_existing_user_with_sessions_and_browser_pairings(panel):
+    app, admin = panel
+    store = app.state.store
+    host, auth = enroll(admin, "PC existente", "127.0.0.2")
+    assert admin.put(f"{API}/accounts/user", json={"password": USER_PASSWORD}).status_code == 200
+    account = admin.get(f"{API}/status").json()["users"][0]
+
+    with TestClient(app, base_url="https://testserver") as user:
+        sign_in(user, "user", USER_PASSWORD)
+        pairing = admin.post(f"{API}/agents/pairing-code", headers=auth).json()
+        assert user.post(f"{API}/pair", json=pairing).status_code == 200
+        assert "__Host-mcmp-user-browser" in user.cookies
+
+        with closing(sqlite3.connect(store.database)) as db:
+            db.executescript("""
+                PRAGMA foreign_keys = OFF;
+                BEGIN IMMEDIATE;
+                CREATE TABLE legacy_accounts (
+                    id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, password TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'user'))
+                );
+                INSERT INTO legacy_accounts SELECT id, name, password, role FROM accounts;
+                DROP TABLE accounts;
+                ALTER TABLE legacy_accounts RENAME TO accounts;
+                COMMIT;
+            """)
+        restarted = create_app(store.database.parent, NETWORK)
+        with TestClient(restarted, base_url="https://testserver") as browser:
+            browser.cookies.update(admin.cookies)
+            state = browser.get(f"{API}/status").json()
+            assert state["role"] == "admin" and state["users"] == [account] and state["paired"] == host
+        with TestClient(restarted, base_url="https://testserver") as browser:
+            browser.cookies.update(user.cookies)
+            state = browser.get(f"{API}/status").json()
+            assert state["role"] == "user" and state["paired"] == host
+            sign_in(browser, "user", USER_PASSWORD)
+            assert browser.get(f"{API}/status").json()["paired"] == host
 
 
 def test_existing_database_keeps_admin_access_settings_and_world(panel, tmp_path):

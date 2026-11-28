@@ -20,11 +20,13 @@ BROWSER_AGE = 365 * 24 * 60 * 60
 CODE_AGE = 10 * 60
 AUTOMATIC_ENROLLMENT = "enroll-auto"
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS accounts (
-    id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, password TEXT NOT NULL,
+ACCOUNT_COLUMNS = """(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, password TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'user'))
-);
+)"""
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS accounts {ACCOUNT_COLUMNS};
 CREATE TABLE IF NOT EXISTS sessions (
     digest TEXT PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts(id),
     csrf TEXT NOT NULL, expires REAL NOT NULL
@@ -88,17 +90,29 @@ class Store:
         with closing(sqlite3.connect(self.database, timeout=10, isolation_level=None)) as db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(SCHEMA)
-        with self.connection(write=True) as db:
-            columns = db.execute("PRAGMA table_info(accounts)").fetchall()
-            if not any(column["name"] == "role" for column in columns):
+            # Rebuild the parent table without changing the IDs used by sessions and browsers.
+            db.execute("PRAGMA foreign_keys = OFF")
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                self.migrate_accounts(db)
                 db.execute(
-                    "ALTER TABLE accounts ADD COLUMN role TEXT NOT NULL DEFAULT 'admin' "
-                    "CHECK (role IN ('admin', 'user'))"
+                    "INSERT OR IGNORE INTO instance (id, settings) VALUES (1, ?)",
+                    (Settings().model_dump_json(),),
                 )
-            db.execute(
-                "INSERT OR IGNORE INTO instance (id, settings) VALUES (1, ?)",
-                (Settings().model_dump_json(),),
-            )
+
+    @staticmethod
+    def migrate_accounts(db: sqlite3.Connection) -> None:
+        schema, = db.execute("SELECT sql FROM sqlite_schema WHERE name = 'accounts'").fetchone()
+        has_role = db.execute("SELECT 1 FROM pragma_table_info('accounts') WHERE name = 'role'").fetchone()
+        if "AUTOINCREMENT" in schema.upper() and has_role:
+            return
+        db.execute(f"CREATE TABLE accounts_new {ACCOUNT_COLUMNS}")
+        role = "role" if has_role else "'admin'"
+        db.execute(f"INSERT INTO accounts_new (id, name, password, role) SELECT id, name, password, {role} FROM accounts")
+        db.execute("DROP TABLE accounts")
+        db.execute("ALTER TABLE accounts_new RENAME TO accounts")
+        if db.execute("PRAGMA foreign_key_check").fetchone():
+            raise sqlite3.IntegrityError("La migración de cuentas no conserva las referencias de la base de datos.")
 
     @contextmanager
     def connection(self, *, write: bool = False):
@@ -116,16 +130,26 @@ class Store:
             db.close()
 
     def add_account(self, name: str, password: str) -> None:
-        if not 1 <= len(name) <= 64:
-            raise Problem("Usa un nombre de 1 a 64 caracteres.", 400)
         if name == "user":
             raise Problem("Crea la cuenta user desde el panel de administración.", 400)
+        self.insert_account(name, password, "admin")
+
+    def create_user(self, name: str, password: str) -> dict:
+        return self.insert_account(name.strip(), password, "user")
+
+    def insert_account(self, name: str, password: str, role: str) -> dict:
+        if not 1 <= len(name) <= 64:
+            raise Problem("Usa un nombre de 1 a 64 caracteres.", 400)
         hashed = self.hash_new_password(password)
         with self.connection(write=True) as db:
-            try:
-                db.execute("INSERT INTO accounts (name, password) VALUES (?, ?)", (name, hashed))
-            except sqlite3.IntegrityError as error:
-                raise Problem("Ya existe una cuenta con ese nombre.") from error
+            account = db.execute(
+                "INSERT INTO accounts (name, password, role) VALUES (?, ?, ?) "
+                "ON CONFLICT(name) DO NOTHING RETURNING id, name",
+                (name, hashed, role),
+            ).fetchone()
+            if account is None:
+                raise Problem("Ya existe una cuenta con ese nombre.")
+            return dict(account)
 
     @staticmethod
     def hash_new_password(password: str) -> str:
@@ -146,6 +170,24 @@ class Store:
             if account is None:
                 raise Problem("Ya existe una cuenta de administración llamada user.")
             db.execute("DELETE FROM sessions WHERE account = ?", (account["id"],))
+
+    def reset_user_password(self, account: int, password: str) -> None:
+        hashed = self.hash_new_password(password)
+        with self.connection(write=True) as db:
+            updated = db.execute(
+                "UPDATE accounts SET password = ? WHERE id = ? AND role = 'user'", (hashed, account),
+            )
+            if not updated.rowcount:
+                raise Problem("No se encontró la cuenta de usuario.", 404)
+            db.execute("DELETE FROM sessions WHERE account = ?", (account,))
+
+    def delete_user(self, account: int) -> None:
+        with self.connection(write=True) as db:
+            if not db.execute("SELECT 1 FROM accounts WHERE id = ? AND role = 'user'", (account,)).fetchone():
+                raise Problem("No se encontró la cuenta de usuario.", 404)
+            db.execute("DELETE FROM sessions WHERE account = ?", (account,))
+            db.execute("DELETE FROM browsers WHERE account = ?", (account,))
+            db.execute("DELETE FROM accounts WHERE id = ?", (account,))
 
     def login(self, name: str, password: str) -> str:
         with self.connection() as db:
@@ -231,10 +273,18 @@ class Store:
             raise Problem("Credencial de agente incorrecta.", 401)
         return row["id"]
 
-    def pair(self, account: int, old_key: str, code: str, *, require_configured: bool) -> str:
+    def pair(
+        self, account: int, old_key: str, code: str, *, session_digest: str, require_configured: bool,
+    ) -> str:
         key = token()
         now = time.time()
         with self.connection(write=True) as db:
+            valid_session = db.execute(
+                "SELECT 1 FROM sessions WHERE digest = ? AND account = ? AND expires > ?",
+                (session_digest, account, now),
+            ).fetchone()
+            if valid_session is None:
+                raise Problem("Inicia sesión en el panel.", 401)
             row = self.consume_code(db, "pair", code)
             if require_configured:
                 host = db.execute("SELECT address FROM agents WHERE id = ?", (row["agent"],)).fetchone()
@@ -303,9 +353,10 @@ class Store:
             }
             if admin:
                 overview["network"] = str(self.network)
-                overview["user_configured"] = db.execute(
-                    "SELECT 1 FROM accounts WHERE name = 'user' AND role = 'user'"
-                ).fetchone() is not None
+                overview["users"] = [dict(row) for row in db.execute(
+                    "SELECT id, name FROM accounts WHERE role = 'user' ORDER BY name"
+                )]
+                overview["user_configured"] = any(user["name"] == "user" for user in overview["users"])
             return overview
 
     def update_settings(self, settings: Settings) -> None:

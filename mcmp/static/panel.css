@@ -60,6 +60,7 @@ code { font-family: "IBM Plex Mono", ui-monospace, monospace; overflow-wrap: any
   box-shadow: .42rem .42rem 0 var(--mint), .42rem 0 0 #b78658, 0 .42rem 0 #618a81;
 }
 .account { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: .65rem; font-size: .88rem; color: var(--muted); }
+#account-name { min-inline-size: 0; overflow-wrap: anywhere; }
 .text-button { border-color: transparent; background: none; padding-inline: .4rem; }
 .shell { max-width: 74rem; margin: 0 auto; padding: clamp(1.25rem, 5vw, 3.25rem) clamp(1rem, 4vw, 2rem); }
 .loading { color: var(--muted); }
@@ -177,6 +178,11 @@ details > button, .token-field { margin-top: .65rem; }
 .enrollment-expiry { margin-top: .4rem; color: var(--accent); font-size: .87rem; }
 .section-heading { margin-bottom: 1rem; }
 .section-heading p { margin-top: .35rem; }
+#no-users { margin-bottom: .85rem; }
+.users-list { margin: 0 0 1rem; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+.users-list li { display: grid; gap: .5rem; padding: .75rem 0; border-bottom: 1px solid var(--line); }
+.user-name { overflow-wrap: anywhere; font-weight: 650; }
+.users-list .actions button { font-size: .85rem; }
 .stack { display: grid; gap: .7rem; }
 .stack > button { justify-self: start; }
 fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
