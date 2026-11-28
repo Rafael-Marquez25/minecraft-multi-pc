@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -1016,6 +1017,27 @@ def test_saved_hardcore_changes_only_the_world_difficulty_flag(tmp_path):
     with pytest.raises(InvalidLevel, match="hardcore"):
         set_saved_hardcore(level, True)
     assert level.read_bytes() == invalid
+
+
+@pytest.mark.parametrize("reply", ["now", "already"])
+@pytest.mark.parametrize("pvp", [True, False])
+def test_agent_accepts_pvp_confirmation_if_value_is_already_set(tmp_path, monkeypatch, reply, pvp):
+    minecraft = Minecraft("java", tmp_path)
+    log = tmp_path / "server.log"
+    log.touch()
+    value = str(pvp).lower()
+    job = Job(id=str(uuid4()), state="starting", address="127.0.0.1", settings={"pvp": pvp}, snapshot=None)
+    exit_codes = iter((None, 0))
+    process = SimpleNamespace(poll=lambda: next(exit_codes))
+
+    def confirm(current, command):
+        assert current is process
+        assert command == f"gamerule minecraft:pvp {value}"
+        with log.open("a") as output:
+            output.write(f"[12:34:56] [Server thread/INFO]: System chat: Game rule pvp is {reply} set to {value}\n")
+
+    monkeypatch.setattr(minecraft, "send_command", confirm)
+    minecraft.apply_pvp(job, process, log)
 
 
 @pytest.mark.parametrize("total", [5, None])

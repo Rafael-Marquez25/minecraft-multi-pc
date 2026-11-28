@@ -192,7 +192,10 @@ class Minecraft:
             return
         value = str(job.settings.pvp).lower()
         deadline = time.monotonic() + 10
-        confirmation = f"[Server thread/INFO]: System chat: Game rule pvp is now set to {value}".encode("ascii")
+        confirmations = tuple(
+            f"[Server thread/INFO]: System chat: Game rule pvp is {result} set to {value}".encode("ascii")
+            for result in ("now", "already")
+        )
         try:
             with log_path.open("rb") as log:
                 log.seek(0, os.SEEK_END)
@@ -201,7 +204,7 @@ class Minecraft:
                     position = log.tell()
                     line = log.readline()
                     if line.endswith(b"\n"):
-                        if line.rstrip().endswith(confirmation):
+                        if line.rstrip().endswith(confirmations):
                             return
                     else:
                         log.seek(position)
