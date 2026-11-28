@@ -41,9 +41,10 @@ cd minecraft-multi-pc
 3. Copia el código de vinculación que aparece en la terminal y pégalo en
    **Vincular navegador**. Para generar otro, ejecuta
    `./scripts/deploy-local.sh pair` en una segunda terminal.
-4. En **Ajustes de la partida**, acepta la EULA y guarda. Pulsa **Iniciar** y
-   conéctate desde Minecraft a la dirección que muestra el panel. Al terminar,
-   pulsa **Detener y guardar**, espera a que se confirme la copia y cierra la
+4. En **Ajustes del servidor**, acepta la EULA y guarda. Crea un mundo desde
+   **Mundos**, selecciónalo en **Partida** y pulsa **Iniciar**. Conéctate
+   desde Minecraft a la dirección que muestra el panel. Al terminar, pulsa
+   **Detener y guardar**, espera a que se confirme la copia y cierra la
    terminal del script con `Ctrl+C`.
 
 Para probar también con una cuenta de usuario, créala desde **Usuarios** en el
@@ -90,8 +91,8 @@ La prueba conserva su estado en `.local/local/`.
    SSH o desde un equipo de confianza e impórtala como autoridad en el
    navegador. Con la VPN conectada, abre <https://10.42.0.1:8443> o la URL
    interna configurada en Nginx y entra como
-   `admin`. En **Ajustes de la partida**, acepta y guarda la EULA. Para dar
-   acceso a otros jugadores, crea sus cuentas en **Usuarios**.
+   `admin`. En **Ajustes del servidor**, acepta y guarda la EULA. Crea un
+   mundo en **Mundos** y da acceso a otros jugadores desde **Usuarios**.
 
 Una vez dentro, cualquier cuenta puede descargar `minecraft-ca.pem` desde
 **Este navegador → Certificado HTTPS**, incluso antes de vincular el PC.
@@ -219,6 +220,12 @@ el coordinador con `--update` para instalar el paquete nuevo.
 git pull --ff-only && ./scripts/restart-server.sh --update
 ```
 
+Si vienes de la versión con una sola partida, el coordinador la añade al
+catálogo como **Mundo actual**, con su configuración y su última copia.
+Actualiza también los agentes antes de iniciar una partida con el selector.
+Usa el mismo directorio de estado de cada equipo para conservar el registro
+y las vinculaciones.
+
 Para reiniciar el coordinador con el paquete instalado, ejecuta
 `./scripts/restart-server.sh`. Renueva el certificado HTTPS directo si ya
 caducó o le quedan 30 días o menos, conserva la CA de los clientes y espera
@@ -230,6 +237,25 @@ el instalador con `--nginx-hostname`. Si usas un certificado público,
 renuévalo con Certbot. El estado del coordinador queda en
 `.local/server/data/`. Al pasar de la IP al dominio, inicia sesión y vuelve
 a vincular el navegador una vez, porque las cookies se guardan por host.
+
+## Gestión de mundos
+
+Desde **Mundos**, `admin` puede crear y renombrar mundos de Minecraft Java
+Vanilla, editar sus ajustes y archivarlos o restaurarlos. Cada mundo conserva
+su propia copia en el coordinador. Archivar retira el mundo del selector y
+permite recuperarlo con **Restaurar**.
+
+Al crear un mundo, puedes indicar la semilla o dejarla vacía para que
+Minecraft elija una aleatoria. La semilla se fija al crear el mundo y la
+generación de estructuras al reservar su primer arranque. Puedes editar la
+dificultad, el máximo de jugadores, el modo de juego predeterminado, hardcore
+y PvP para siguientes arranques. Hardcore requiere supervivencia y dificultad
+difícil. La partida migrada conserva su regla de PvP hasta que la cambies en
+el panel.
+
+Para jugar, selecciona un mundo en **Partida** y pulsa **Iniciar** desde
+un PC vinculado. Solo puede haber un mundo en ejecución. Para cambiar,
+pulsa **Detener y guardar** y espera a que el coordinador confirme la copia.
 
 ## Gestión de usuarios
 
@@ -273,10 +299,16 @@ lo conecta al coordinador que ya está funcionando en el servidor.
    recibe el registro. Los jugadores deben poder alcanzar esa IP por el
    puerto TCP de Minecraft, `25565` por defecto.
 4. Pega el código que muestra el script en **Vincular navegador**. Deja la
-   terminal abierta y pulsa **Iniciar** en el panel. Si el código de
-   vinculación caduca, ejecuta `./scripts/deploy-agent.sh pair` en otra
-   terminal. Si caduca el de registro, genera uno nuevo en el panel y
-   vuelve a ejecutar el comando de alta.
+   terminal abierta, elige un mundo en **Partida** y pulsa **Iniciar**.
+   Si el código de vinculación caduca, ejecuta `./scripts/deploy-agent.sh pair`
+   en otra terminal. Si caduca el de registro, genera uno nuevo en el panel
+   y vuelve a ejecutar el comando de alta.
+
+Desde una cuenta de usuario, puedes guardar la **RAM máxima para el próximo
+arranque** en **Este navegador** después de vincular el PC. El valor se guarda
+para tu cuenta y ese PC, y se aplica cada vez que inicias allí. Puedes cambiarlo
+durante una partida y se aplicará cuando vuelvas a iniciar. **Usar valor
+predeterminado** recupera la RAM que fija `admin` en **Ajustes del servidor**.
 
 Para un alta manual, `admin` puede marcar **Configurar la IPv4 VPN
 manualmente** al generar el código y guardar luego la IP en **Red de los

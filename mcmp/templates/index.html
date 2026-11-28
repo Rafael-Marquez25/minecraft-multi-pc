@@ -46,6 +46,7 @@
             <div id="game-state" class="state" role="status"><span>Parado</span></div>
           </div>
           <p id="state-help" class="state-help"></p>
+          <label id="world-picker">Mundo para iniciar<select id="selected-world" required></select></label>
           <div id="game-progress" class="game-progress" hidden>
             <div class="progress-caption">
               <label id="progress-label" for="progress-bar" role="status"></label>
@@ -54,6 +55,7 @@
             <progress id="progress-bar" max="100" aria-describedby="progress-count"></progress>
           </div>
           <dl class="facts">
+            <div id="run-world-fact" hidden><dt>Mundo de la ejecución</dt><dd id="run-world"></dd></div>
             <div><dt>Anfitrión</dt><dd id="active-host">—</dd></div>
             <div><dt>Última copia guardada</dt><dd id="last-save">—</dd></div>
           </dl>
@@ -68,7 +70,7 @@
           </div>
           <p id="game-feedback" class="feedback" role="status"></p>
           <details id="game-console" class="game-console" hidden>
-            <summary>Consola de Minecraft</summary>
+            <summary id="console-title">Consola de Minecraft</summary>
             <div class="console-view">
               <div class="console-navigation" aria-label="Páginas del registro">
                 <button id="console-older" class="text-button" type="button" hidden>Logs anteriores</button>
@@ -90,6 +92,19 @@
           <p id="device-name" class="device-name">Sin vincular</p>
           <p id="device-help" class="muted"></p>
           <p id="pair-success" class="feedback device-feedback" role="status"></p>
+          <form id="host-memory-form" class="host-memory" method="post" hidden>
+            <fieldset class="stack">
+              <label>RAM máxima para el próximo arranque (MiB)
+                <input name="memory_mib" type="number" min="1024" max="65536" aria-describedby="host-memory-default" required>
+              </label>
+              <p id="host-memory-default" class="muted"></p>
+              <div class="actions">
+                <button type="submit">Guardar RAM</button>
+                <button id="reset-host-memory" type="submit" formnovalidate>Usar valor predeterminado</button>
+              </div>
+            </fieldset>
+            <p id="host-memory-feedback" class="feedback" role="status"></p>
+          </form>
           {% if ca_available %}
           <details id="certificate-info">
             <summary>Certificado HTTPS</summary>
@@ -140,24 +155,28 @@
         </section>
       </div>
 
+      <section class="surface world-management" aria-labelledby="worlds-title" data-admin-only hidden>
+        <div class="world-heading">
+          <h2 id="worlds-title">Mundos</h2>
+          <button id="new-world" type="button">Crear mundo</button>
+        </div>
+        <p id="no-worlds" class="muted">Crea un mundo para que los usuarios puedan iniciarlo.</p>
+        <ul id="worlds-list" class="worlds-list" aria-label="Mundos administrados" hidden></ul>
+        <p id="worlds-feedback" class="feedback" role="status"></p>
+      </section>
+
       <div class="settings-grid" data-admin-only hidden>
         <section class="surface" aria-labelledby="settings-title">
           <div class="section-heading">
-            <h2 id="settings-title">Ajustes de la partida</h2>
+            <h2 id="settings-title">Ajustes del servidor</h2>
             <p id="settings-help" class="muted" hidden>Podrás editarlos cuando termine la ejecución.</p>
           </div>
           <form id="settings-form">
             <fieldset id="settings-fields">
               <div class="form-grid">
                 <label>Versión<select name="version"><option value="26.3">Java Vanilla 26.3</option></select></label>
-                <label>RAM (MiB)<input name="memory_mib" type="number" min="1024" max="65536" value="2048" required></label>
+                <label>RAM predeterminada (MiB)<input name="memory_mib" type="number" min="1024" max="65536" value="2048" required></label>
                 <label>Puerto de juego<input name="port" type="number" min="1024" max="65535" value="25565" required></label>
-                <label>Máximo de jugadores<input name="max_players" type="number" min="1" max="100" value="4" required></label>
-                <label>Dificultad<select name="difficulty">
-                  <option value="peaceful">Pacífico</option><option value="easy">Fácil</option>
-                  <option value="normal" selected>Normal</option><option value="hard">Difícil</option>
-                </select></label>
-                <label>Semilla<input name="seed" maxlength="128" placeholder="Aleatoria"><small id="seed-help" hidden>Fijada para el mundo actual.</small></label>
               </div>
               <label class="check"><input name="eula" type="checkbox"> <span>Acepto la <a href="https://www.minecraft.net/es-es/eula" target="_blank" rel="noopener noreferrer">EULA de Minecraft</a>.</span></label>
               <button>Guardar ajustes</button>
@@ -199,6 +218,44 @@
       </div>
     </div>
   </main>
+
+  <dialog id="world-dialog" aria-labelledby="world-dialog-title">
+    <form id="world-form" class="stack">
+      <h2 id="world-dialog-title">Crear mundo</h2>
+      <fieldset id="world-fields" class="stack">
+        <label>Nombre<input name="name" maxlength="80" required></label>
+        <label>Semilla<input name="seed" maxlength="128" placeholder="Aleatoria" aria-describedby="world-seed-help">
+          <small id="world-seed-help">La semilla queda fijada al crear el mundo.</small>
+        </label>
+        <div class="world-form-grid">
+          <label>Modo de juego predeterminado<select name="gamemode">
+            <option value="survival">Supervivencia</option><option value="creative">Creativo</option>
+            <option value="adventure">Aventura</option><option value="spectator">Espectador</option>
+          </select></label>
+          <label>Dificultad<select name="difficulty">
+            <option value="peaceful">Pacífico</option><option value="easy">Fácil</option>
+            <option value="normal" selected>Normal</option><option value="hard">Difícil</option>
+          </select></label>
+          <label>Máximo de jugadores<input name="max_players" type="number" min="1" max="100" value="4" required></label>
+          <label>PvP<select name="pvp">
+            <option value="true">Activado</option><option value="false">Desactivado</option>
+            <option value="preserve" hidden>Conservar regla guardada</option>
+          </select></label>
+        </div>
+        <label class="check"><input name="hardcore" type="checkbox"> Hardcore (supervivencia en difícil)</label>
+        <div>
+          <label class="check"><input name="generate_structures" type="checkbox" checked aria-describedby="world-structures-help"> Generar estructuras</label>
+          <small id="world-structures-help" class="muted">Se fija en el primer arranque.</small>
+        </div>
+      </fieldset>
+      <p id="world-active-help" class="muted" hidden>Podrás editar este mundo cuando termine el guardado.</p>
+      <div class="actions">
+        <button id="cancel-world" type="button">Cancelar</button>
+        <button id="save-world" class="primary">Crear mundo</button>
+      </div>
+      <p id="world-feedback" class="feedback" role="status"></p>
+    </form>
+  </dialog>
 
   <dialog id="recover-dialog" aria-labelledby="recover-title">
     <form id="recover-form" class="stack">

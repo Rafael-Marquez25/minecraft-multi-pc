@@ -21,6 +21,15 @@ const commandInput = commandForm.elements.command;
 const commandButton = commandForm.querySelector("button");
 const pairDetails = byId("device-pair");
 const pairForm = byId("pair-form");
+const hostMemoryForm = byId("host-memory-form");
+const hostMemoryFields = hostMemoryForm.querySelector("fieldset");
+const hostMemoryInput = hostMemoryForm.elements.memory_mib;
+const resetHostMemory = byId("reset-host-memory");
+const startButton = byId("start");
+const worldSelect = byId("selected-world");
+const worldsList = byId("worlds-list");
+const worldDialog = byId("world-dialog");
+const worldForm = byId("world-form");
 
 const states = {
   idle: ["Parado", "Inicia la partida en el PC vinculado a este navegador."],
@@ -47,6 +56,7 @@ const phases = {
 };
 const fallbackPhase = { starting: "preparing", stopping: "stopping", saving: "packing" };
 const numbers = new Intl.NumberFormat("es-ES", { maximumFractionDigits: 1 });
+const saveDates = new Intl.DateTimeFormat("es-ES", { dateStyle: "short", timeStyle: "short" });
 const consoleLimit = 2 * 64 * 1024;
 
 let status = null;
@@ -54,8 +64,11 @@ let csrf = "";
 let refreshNumber = 0;
 let settingsDirty = false;
 let addressDirty = false;
+let hostMemoryDirty = false;
 let signature = null;
 let usersSignature = null;
+let worldChoicesSignature = null;
+let worldsSignature = null;
 let terminal = null;
 
 function feedback(id, message = "", error = false) {
@@ -204,6 +217,7 @@ async function checkCommand(view) {
 function renderConsole(data) {
   const run = data.console?.run || null;
   if (run !== (terminal?.run || null)) resetConsole(run, data.state === "starting");
+  byId("console-title").textContent = run ? "Consola de " + data.console.world : "Consola de Minecraft";
   commandControls();
   if (terminal) {
     loadConsole();
@@ -212,7 +226,7 @@ function renderConsole(data) {
 }
 
 function showLogin() {
-  settingsDirty = addressDirty = false;
+  settingsDirty = addressDirty = hostMemoryDirty = false;
   status = null;
   resetConsole(null);
   csrf = "";
@@ -229,8 +243,13 @@ function showLogin() {
   feedback("pair-success");
   feedback("pair-feedback");
   feedback("enrollment-feedback");
+  hostMemoryForm.reset();
+  hostMemoryForm.hidden = true;
+  feedback("host-memory-feedback");
   adminOnly.forEach((element) => { element.hidden = true; });
   clearUserManagement();
+  clearWorldSelection();
+  clearWorldManagement();
   if (recoverDialog.open) recoverDialog.close();
 }
 
@@ -252,7 +271,56 @@ function fillAddress() {
   addressForm.querySelector("button").disabled = locked;
 }
 
+function updateStartButton() {
+  const paired = status?.agents.find((host) => host.id === status.paired);
+  startButton.disabled = !worldSelect.value || hostMemoryFields.disabled || !paired?.online
+    || !paired?.address || !paired?.world_options || !status.settings.eula;
+}
+
+function clearWorldSelection() {
+  worldChoicesSignature = null;
+  worldSelect.replaceChildren();
+}
+
+function renderWorldSelection(data) {
+  const worlds = data.worlds.filter((world) => !world.archived);
+  const choices = JSON.stringify(worlds.map(({ id, name }) => [id, name]));
+  if (worldChoicesSignature !== choices) {
+    const selected = worldSelect.value;
+    const prompt = worlds.length ? "Selecciona un mundo" : "No hay mundos disponibles";
+    worldSelect.replaceChildren(new Option(prompt, ""), ...worlds.map((world) => new Option(world.name, world.id)));
+    if (worlds.some((world) => world.id === selected)) worldSelect.value = selected;
+    else if (worlds.length === 1) worldSelect.value = worlds[0].id;
+    worldChoicesSignature = choices;
+  }
+  worldSelect.disabled = !worlds.length;
+  byId("world-picker").hidden = data.busy;
+  byId("run-world-fact").hidden = !data.run?.world;
+  byId("run-world").textContent = data.run?.world.name || "";
+  const world = data.busy ? data.run?.world : worlds.find(({ id }) => id === worldSelect.value);
+  byId("last-save").textContent = world ? saveText(world) : "—";
+  updateStartButton();
+}
+
+function saveText(world) {
+  return world.saved_at === null ? "Aún no hay una copia" : saveDates.format(world.saved_at * 1000);
+}
+
+function renderHostMemory(previous) {
+  const memory = status.host_memory;
+  hostMemoryForm.hidden = !memory;
+  if (!memory || previous?.paired !== status.paired || previous?.user !== status.user) {
+    hostMemoryDirty = false;
+    feedback("host-memory-feedback");
+  }
+  if (!memory) return;
+  if (!hostMemoryDirty) hostMemoryInput.value = memory.memory_mib ?? memory.default_mib;
+  byId("host-memory-default").textContent = `El valor predeterminado de admin es ${memory.default_mib} MiB.`;
+  resetHostMemory.disabled = memory.memory_mib === null && !hostMemoryDirty;
+}
+
 function render(data) {
+  const previous = status;
   const previousState = status?.state;
   const previousRole = status?.role;
   status = data;
@@ -260,7 +328,11 @@ function render(data) {
   const admin = data.role === "admin";
   adminOnly.forEach((element) => { element.hidden = !admin; });
   if (!admin && recoverDialog.open) recoverDialog.close();
-  if (!admin && previousRole === "admin") clearUserManagement();
+  if (!admin && previousRole === "admin") {
+    clearUserManagement();
+    clearWorldManagement();
+  }
+  if (previous && previous.user !== data.user) clearWorldSelection();
   byId("loading").hidden = true;
   byId("login-panel").hidden = true;
   byId("dashboard").hidden = false;
@@ -277,23 +349,24 @@ function render(data) {
   renderProgress(data);
   renderConsole(data);
   byId("game-version").textContent = "Java Edition · " + data.settings.version;
-  byId("active-host").textContent = data.busy ? data.run.host : "—";
-  byId("last-save").textContent = data.saved_at
-    ? new Intl.DateTimeFormat("es-ES", { dateStyle: "short", timeStyle: "short" }).format(new Date(data.saved_at * 1000))
-    : "Aún no hay una copia";
+  byId("active-host").textContent = data.busy && data.run ? data.run.host : "—";
   byId("endpoint-wrap").hidden = !data.run?.endpoint;
   byId("endpoint").textContent = data.run?.endpoint || "";
   const paired = data.agents.find((host) => host.id === data.paired);
-  byId("start").hidden = data.busy;
-  byId("start").disabled = !paired?.online || !paired?.address || !data.settings.eula;
+  startButton.hidden = data.busy;
+  renderWorldSelection(data);
   byId("stop").hidden = data.state !== "running";
   byId("recover").hidden = !admin || !["offline", "interrupted"].includes(data.state);
   if (!data.busy && !data.run?.reason) {
-    if (!paired) byId("state-help").textContent = "Vincula este navegador con un PC para iniciar.";
+    if (!worldSelect.value) byId("state-help").textContent = worldSelect.disabled
+      ? (admin ? "Crea o restaura un mundo para iniciar." : "El administrador debe habilitar un mundo para iniciar.")
+      : "Elige el mundo que quieres iniciar.";
+    else if (!paired) byId("state-help").textContent = "Vincula este navegador con un PC para iniciar.";
     else if (!paired.online) byId("state-help").textContent = "Inicia el agente del PC vinculado.";
     else if (!paired.address) byId("state-help").textContent = admin
       ? "Guarda la IPv4 VPN del PC vinculado."
       : "Pide al admin que configure la dirección del PC vinculado.";
+    else if (!paired.world_options) byId("state-help").textContent = "Actualiza el agente de este PC para iniciar mundos.";
     else if (!data.settings.eula) byId("state-help").textContent = admin
       ? "Acepta y guarda la EULA en los ajustes."
       : "El admin debe aceptar la EULA de Minecraft antes de que puedas iniciar.";
@@ -304,6 +377,7 @@ function render(data) {
     : "Vincula este navegador para ejecutar Minecraft en su PC.";
   pairDetails.classList.toggle("pairing-needed", !paired);
   pairDetails.querySelector("summary").textContent = paired ? "Cambiar vinculación" : "Vincular navegador";
+  renderHostMemory(previous);
 
   if (admin) renderAdministration(data);
 }
@@ -347,8 +421,97 @@ function renderUsers(users) {
   }));
 }
 
+function clearWorldManagement() {
+  if (worldDialog.open) worldDialog.close();
+  worldForm.reset();
+  worldsList.replaceChildren();
+  worldsSignature = null;
+  feedback("worlds-feedback");
+}
+
+function lockWorldEditor(world) {
+  const active = Boolean(world && status.busy && status.run?.world.id === world.id);
+  byId("world-fields").disabled = active;
+  byId("save-world").disabled = active;
+  byId("world-active-help").hidden = !active;
+  const locked = Boolean(world?.generation_locked);
+  const structures = worldForm.elements.generate_structures;
+  structures.disabled = locked;
+  if (locked) structures.checked = world.options.generate_structures;
+  byId("world-structures-help").textContent = locked
+    ? "Fijada desde el primer arranque." : "Se fija en el primer arranque.";
+}
+
+function openWorldEditor(world) {
+  const fields = worldForm.elements;
+  worldForm.reset();
+  worldForm.dataset.world = world?.id || "";
+  byId("world-dialog-title").textContent = world ? "Editar mundo" : "Crear mundo";
+  byId("save-world").textContent = world ? "Guardar mundo" : "Crear mundo";
+  fields.seed.readOnly = Boolean(world);
+  const preserve = fields.pvp.querySelector('[value="preserve"]');
+  preserve.hidden = world?.options.pvp !== null;
+  if (world) {
+    fields.name.value = world.name;
+    fields.seed.value = world.options.seed;
+    fields.gamemode.value = world.options.gamemode;
+    fields.difficulty.value = world.options.difficulty;
+    fields.max_players.value = world.options.max_players;
+    fields.hardcore.checked = world.options.hardcore;
+    fields.generate_structures.checked = world.options.generate_structures;
+    fields.pvp.value = world.options.pvp === null ? "preserve" : String(world.options.pvp);
+  }
+  lockWorldEditor(world);
+  feedback("world-feedback");
+  worldDialog.showModal();
+}
+
+function renderWorldManagement(data) {
+  if (worldDialog.open) lockWorldEditor(data.worlds.find(({ id }) => id === worldForm.dataset.world));
+  const active = data.busy ? data.run?.world.id : null;
+  const signature = JSON.stringify([active, data.worlds]);
+  if (worldsSignature === signature) return;
+  worldsSignature = signature;
+  byId("no-worlds").hidden = Boolean(data.worlds.length);
+  worldsList.hidden = !data.worlds.length;
+  worldsList.replaceChildren(...data.worlds.map((world) => {
+    const item = document.createElement("li");
+    const details = document.createElement("div");
+    const name = document.createElement("bdi");
+    name.className = "user-name";
+    name.textContent = world.name;
+    const copy = document.createElement("p");
+    copy.className = "muted";
+    const state = world.archived ? "Archivado · " : active === world.id ? "En uso · " : "";
+    copy.textContent = state + saveText(world);
+    details.append(name, copy);
+    const controls = document.createElement("div");
+    controls.className = "actions";
+    const edit = document.createElement("button");
+    const archive = document.createElement("button");
+    edit.type = archive.type = "button";
+    edit.textContent = "Editar";
+    archive.textContent = world.archived ? "Restaurar" : "Archivar";
+    edit.setAttribute("aria-label", "Editar " + world.name);
+    archive.setAttribute("aria-label", archive.textContent + " " + world.name);
+    edit.disabled = archive.disabled = active === world.id;
+    edit.addEventListener("click", () => openWorldEditor(world));
+    action(archive, "click", "worlds-feedback", async () => {
+      await api("/worlds/" + world.id, "PATCH", { archived: !world.archived });
+      await refresh();
+      if (status?.role === "admin") {
+        feedback("worlds-feedback", world.archived ? "Mundo restaurado." : "Mundo archivado.");
+      }
+    });
+    controls.append(edit, archive);
+    item.append(details, controls);
+    return item;
+  }));
+}
+
 function renderAdministration(data) {
   renderUsers(data.users);
+  renderWorldManagement(data);
   if (!settingsDirty) {
     for (const [name, value] of Object.entries(data.settings)) {
       const input = settingsForm.elements.namedItem(name);
@@ -358,8 +521,6 @@ function renderAdministration(data) {
   }
   byId("settings-fields").disabled = data.busy;
   byId("settings-help").hidden = !data.busy;
-  settingsForm.elements.seed.readOnly = Boolean(data.saved_at);
-  byId("seed-help").hidden = !data.saved_at;
   byId("network-range").textContent = "Red de pruebas " + data.network;
   addressForm.hidden = !data.agents.length;
   byId("no-agents").hidden = Boolean(data.agents.length);
@@ -402,7 +563,7 @@ function action(node, eventName, messageId, callback) {
     node.setAttribute("aria-busy", "true");
     feedback(messageId);
     try {
-      await callback();
+      await callback(event);
     } catch (error) {
       feedback(messageId, error.message, true);
     } finally {
@@ -428,10 +589,11 @@ action(byId("logout"), "click", "connection-error", async () => {
   showLogin();
 });
 
-action(byId("start"), "click", "game-feedback", async () => {
-  await api("/start", "POST");
+action(startButton, "click", "game-feedback", async () => {
+  await api("/start", "POST", { world_id: worldSelect.value });
   await refresh();
 });
+worldSelect.addEventListener("change", () => render(status));
 
 action(byId("stop"), "click", "game-feedback", async () => {
   await api("/runs/" + status.run.id + "/stop", "POST");
@@ -473,9 +635,10 @@ byId("recover").addEventListener("click", () => {
   recoveryRun = status.run.id;
   recoverForm.reset();
   feedback("recover-feedback");
-  byId("recover-copy").textContent = status.saved_at
-    ? "El siguiente arranque usará la última copia del coordinador. Se pueden perder los cambios posteriores."
-    : "Todavía no hay una copia central. El siguiente arranque generará un mundo nuevo.";
+  byId("recover-title").textContent = "Recuperar " + status.run.world.name;
+  byId("recover-copy").textContent = status.run.world.saved_at
+    ? "Al volver a iniciar este mundo se usará su última copia. Se pueden perder los cambios posteriores."
+    : "Este mundo todavía no tiene una copia central. Se generará de nuevo en el próximo arranque.";
   recoverDialog.showModal();
 });
 byId("cancel-recover").addEventListener("click", () => recoverDialog.close());
@@ -503,6 +666,34 @@ action(pairForm, "submit", "pair-feedback", async () => {
     fillAddress();
   }
   if (status) feedback("pair-success", "Navegador vinculado.");
+});
+
+hostMemoryInput.addEventListener("input", () => {
+  hostMemoryDirty = true;
+  resetHostMemory.disabled = false;
+  feedback("host-memory-feedback");
+});
+
+action(hostMemoryForm, "submit", "host-memory-feedback", async (event) => {
+  const agent = status.paired;
+  const session = csrf;
+  const memoryMib = event.submitter === resetHostMemory ? null : hostMemoryInput.valueAsNumber;
+  hostMemoryFields.disabled = true;
+  updateStartButton();
+  try {
+    await api(`/agents/${agent}/memory`, "PUT", { memory_mib: memoryMib });
+    if (csrf !== session || status?.paired !== agent) return;
+    hostMemoryDirty = false;
+    await refresh();
+    if (csrf === session && status?.paired === agent) {
+      feedback("host-memory-feedback", memoryMib === null
+        ? "Se usará la RAM predeterminada en el próximo arranque."
+        : "RAM guardada para el próximo arranque.");
+    }
+  } finally {
+    hostMemoryFields.disabled = false;
+    updateStartButton();
+  }
 });
 
 action(byId("enrollment"), "click", "enrollment-feedback", async () => {
@@ -563,6 +754,27 @@ action(deleteUserForm, "submit", "delete-user-feedback", async () => {
   }
 });
 
+byId("new-world").addEventListener("click", () => openWorldEditor());
+byId("cancel-world").addEventListener("click", () => worldDialog.close());
+action(worldForm, "submit", "world-feedback", async () => {
+  const fields = worldForm.elements;
+  const id = worldForm.dataset.world;
+  const options = {
+    name: fields.name.value.trim(),
+    difficulty: fields.difficulty.value,
+    max_players: fields.max_players.valueAsNumber,
+    gamemode: fields.gamemode.value,
+    hardcore: fields.hardcore.checked,
+  };
+  if (fields.pvp.value !== "preserve") options.pvp = fields.pvp.value === "true";
+  if (!fields.generate_structures.disabled) options.generate_structures = fields.generate_structures.checked;
+  if (!id) options.seed = fields.seed.value;
+  await api(id ? "/worlds/" + id : "/worlds", id ? "PATCH" : "POST", options);
+  worldDialog.close();
+  await refresh();
+  if (status?.role === "admin") feedback("worlds-feedback", id ? "Mundo actualizado." : "Mundo creado.");
+});
+
 settingsForm.addEventListener("input", () => { settingsDirty = true; });
 action(settingsForm, "submit", "settings-feedback", async () => {
   const input = settingsForm.elements;
@@ -570,9 +782,6 @@ action(settingsForm, "submit", "settings-feedback", async () => {
     version: input.version.value,
     memory_mib: input.memory_mib.valueAsNumber,
     port: input.port.valueAsNumber,
-    seed: input.seed.value,
-    difficulty: input.difficulty.value,
-    max_players: input.max_players.valueAsNumber,
     eula: input.eula.checked,
   });
   settingsDirty = false;

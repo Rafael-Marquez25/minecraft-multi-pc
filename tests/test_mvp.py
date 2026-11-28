@@ -1,5 +1,7 @@
+import gzip
 import hashlib
 import io
+import json
 import socket
 import sqlite3
 import subprocess
@@ -9,11 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from mcmp.level import InvalidLevel, set_saved_hardcore
 from mcmp.minecraft import Minecraft, MinecraftError
 from mcmp.protocol import CONSOLE_PAGE, OFFLINE_AFTER, Job, token_digest
 from mcmp.snapshots import InvalidSnapshot, create_archive, inspect_archive
@@ -42,9 +46,27 @@ def sign_in(client, name="admin", password=PASSWORD):
 
 def configure(client):
     settings = client.get(f"{API}/status").json()["settings"]
-    settings.update(eula=True, seed="mundo de prueba", memory_mib=1024)
+    settings.update(eula=True, memory_mib=1024)
     assert client.put(f"{API}/settings", json=settings).status_code == 200
+    create_world(client, "Mundo de prueba", seed="semilla de prueba")
     return settings
+
+
+def create_world(client, name, **options):
+    response = client.post(f"{API}/worlds", json={"name": name, **options})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def start(client, world_id=None, **kwargs):
+    if world_id is None:
+        world, = client.get(f"{API}/status").json()["worlds"]
+        world_id = world["id"]
+    return client.post(f"{API}/start", json={"world_id": world_id}, **kwargs)
+
+
+def agent_poll(client, auth, **report):
+    return client.post(f"{API}/agents/poll", headers=auth, json={"world_options": True, **report})
 
 
 def enroll(client, name, address):
@@ -54,7 +76,7 @@ def enroll(client, name, address):
     assert client.post(f"{API}/agents/enroll", json={"name": name, "code": code}).status_code == 400
     agent = response.json()
     auth = {"Authorization": f'Bearer {agent["token"]}'}
-    assert client.post(f"{API}/agents/poll", headers=auth).status_code == 200
+    assert agent_poll(client, auth).status_code == 200
     assert client.put(f'{API}/agents/{agent["id"]}/address', json={"address": address}).status_code == 200
     pairing = client.post(f"{API}/agents/pairing-code", headers=auth).json()
     assert client.post(f"{API}/pair", json=pairing).status_code == 200
@@ -66,10 +88,10 @@ def event(client, run, auth, name):
     return client.post(f"{API}/runs/{run}/events", json={"event": name}, headers=auth)
 
 
-def make_world(tmp_path):
-    folder = tmp_path / "minecraft"
+def make_world(tmp_path, name="minecraft"):
+    folder = tmp_path / name
     (folder / "world").mkdir(parents=True)
-    (folder / "world" / "level.dat").write_bytes(b"a world")
+    (folder / "world" / "level.dat").write_bytes(name.encode())
     (folder / "world" / "session.lock").touch()
     archive = tmp_path / "world.tar.gz"
     create_archive(folder, archive)
@@ -221,8 +243,8 @@ def test_vpn_self_service_enrollment(tmp_path, certificates, role):
         pairing = agent.post(f"{API}/agents/pairing-code", headers=auth).raise_for_status().json()
         assert browser.post(f"{API}/pair", json=pairing).status_code == 200
         assert browser.post(f"{API}/pair", json=pairing).status_code == 400
-        assert agent.post(f"{API}/agents/poll", headers=auth).status_code == 200
-        started = browser.post(f"{API}/start")
+        assert agent_poll(agent, auth).status_code == 200
+        started = start(browser)
         assert started.status_code == 202
         run = started.json()
         assert run["paired"] == identity["id"]
@@ -300,22 +322,21 @@ def test_user_can_play_and_read_console_but_cannot_manage_the_server(panel, tmp_
         assert state["agents"] == []
         assert state["settings"] == {"version": settings["version"], "eula": True}
         assert "network" not in state and "user_configured" not in state and "users" not in state
-        assert user.post(f"{API}/start").status_code == 409
+        assert start(user).status_code == 409
         assert user.post(f"{API}/pair", json=pairing).status_code == 409
         address = f'{API}/agents/{agent["id"]}/address'
         assert admin.put(address, json={"address": "127.0.0.3"}).status_code == 200
         assert user.post(f"{API}/pair", json=pairing).status_code == 200
-        assert user.post(f"{API}/start").status_code == 409
-        poll = f"{API}/agents/poll"
-        assert admin.post(poll, headers=auth).status_code == 200
-        assert user.post(f"{API}/start", headers={"X-CSRF-Token": ""}).status_code == 403
-        started = user.post(f"{API}/start")
+        assert start(user).status_code == 409
+        assert agent_poll(admin, auth).status_code == 200
+        assert start(user, headers={"X-CSRF-Token": ""}).status_code == 403
+        started = start(user)
         assert started.status_code == 202
         assert [host["id"] for host in started.json()["agents"]] == [agent["id"]]
         run = f'{API}/runs/{started.json()["run_id"]}'
         assert event(admin, started.json()["run_id"], auth, "claim").status_code == 200
         assert event(admin, started.json()["run_id"], auth, "ready").status_code == 200
-        assert admin.post(poll, headers=auth, json={}).status_code == 200
+        assert agent_poll(admin, auth).status_code == 200
         assert admin.put(f"{run}/console?offset=0", headers=auth, content=b"Done!").status_code == 200
         state = user.get(f"{API}/status").json()
         assert state["run"]["endpoint"] == "127.0.0.3:25565"
@@ -342,10 +363,10 @@ def test_user_can_play_and_read_console_but_cannot_manage_the_server(panel, tmp_
         assert event(admin, started.json()["run_id"], auth, "saving").status_code == 200
         content = make_world(tmp_path)
         assert admin.put(f"{run}/snapshot", content=content, headers=upload_headers(content, auth)).status_code == 200
-        assert user.get(f"{API}/status").json()["saved_at"] is not None
+        assert user.get(f"{API}/status").json()["worlds"][0]["saved_at"] is not None
         assert user.get(f"{run}/console").content == b"Done!"
 
-        admin_started = admin.post(f"{API}/start").json()
+        admin_started = start(admin).json()
         assert admin_started["run"]["agent"] == admin_host
         second = admin_started["run_id"]
         assert event(admin, second, admin_auth, "claim").status_code == 200
@@ -434,7 +455,7 @@ def test_reset_and_delete_only_affect_the_selected_user(panel):
         sign_in(user, "Dani", USER_PASSWORD)
         pairing = admin.post(f"{API}/agents/pairing-code", headers=auth).json()
         assert user.post(f"{API}/pair", json=pairing).status_code == 200
-        run = user.post(f"{API}/start").json()["run_id"]
+        run = start(user).json()["run_id"]
         assert event(admin, run, auth, "claim").status_code == 200
         assert event(admin, run, auth, "ready").status_code == 200
 
@@ -485,6 +506,7 @@ def test_migrates_existing_user_with_sessions_and_browser_pairings(panel):
             db.executescript("""
                 PRAGMA foreign_keys = OFF;
                 BEGIN IMMEDIATE;
+                DROP TABLE host_memory;
                 CREATE TABLE legacy_accounts (
                     id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, password TEXT NOT NULL,
                     role TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'user'))
@@ -503,23 +525,38 @@ def test_migrates_existing_user_with_sessions_and_browser_pairings(panel):
             browser.cookies.update(user.cookies)
             state = browser.get(f"{API}/status").json()
             assert state["role"] == "user" and state["paired"] == host
+            assert state["host_memory"] == {"memory_mib": None, "default_mib": 2048}
             sign_in(browser, "user", USER_PASSWORD)
             assert browser.get(f"{API}/status").json()["paired"] == host
 
 
-def test_existing_database_keeps_admin_access_settings_and_world(panel, tmp_path):
+def test_migrates_single_world_database_without_losing_active_run(panel, tmp_path):
     app, client = panel
     settings = configure(client)
     host, auth = enroll(client, "PC existente", "127.0.0.2")
-    saved = client.post(f"{API}/start").json()["run_id"]
+    saved = start(client).json()["run_id"]
     assert event(client, saved, auth, "claim").status_code == 200
     assert event(client, saved, auth, "saving").status_code == 200
     content = make_world(tmp_path)
     assert client.put(
         f"{API}/runs/{saved}/snapshot", content=content, headers=upload_headers(content, auth),
     ).status_code == 200
+    active = start(client).json()["run_id"]
+    assert event(client, active, auth, "claim").status_code == 200
+    assert event(client, active, auth, "saving").status_code == 200
 
     with app.state.store.connection(write=True) as db:
+        # Reproduce the single-world schema and job payload while keeping the real archive.
+        db.execute("CREATE TABLE instance (id INTEGER PRIMARY KEY, settings TEXT NOT NULL, snapshot TEXT, saved_at REAL)")
+        instance = db.execute("SELECT snapshot, saved_at FROM worlds").fetchone()
+        legacy = {**settings, "seed": "semilla de prueba", "difficulty": "easy", "max_players": 8}
+        db.execute("INSERT INTO instance VALUES (1, ?, ?, ?)", (json.dumps(legacy), *instance))
+        db.execute("UPDATE runs SET settings = ?", (json.dumps(legacy),))
+        db.execute("ALTER TABLE runs DROP COLUMN world")
+        db.execute("ALTER TABLE runs DROP COLUMN requires_world_options")
+        db.execute("ALTER TABLE agents DROP COLUMN world_options")
+        db.execute("DROP TABLE worlds")
+        db.execute("DROP TABLE coordinator_settings")
         db.execute("ALTER TABLE accounts DROP COLUMN role")
         db.execute("INSERT INTO accounts (name, password) SELECT 'user', password FROM accounts WHERE name = 'admin'")
 
@@ -531,12 +568,260 @@ def test_existing_database_keeps_admin_access_settings_and_world(panel, tmp_path
         assert state["role"] == "admin"
         assert state["settings"] == settings
         assert state["paired"] == host
-        assert state["saved_at"] is not None
+        world, = state["worlds"]
+        assert world["name"] == "Mundo actual" and world["saved_at"] == instance["saved_at"]
+        assert world["generation_locked"] and world["options"]["pvp"] is None
+        assert all(world["options"][key] == legacy[key] for key in ("seed", "difficulty", "max_players"))
+        assert state["run"]["id"] == active and state["run"]["world"]["id"] == world["id"]
+        assert browser.post(f"{API}/agents/poll", headers=auth).json()["job"]["id"] == active
+        assert browser.get(f"{API}/runs/{active}/snapshot", headers=auth).content == content
+        latest = make_world(tmp_path, "ultimo progreso")
+        assert browser.put(
+            f"{API}/runs/{active}/snapshot", content=latest, headers=upload_headers(latest, auth),
+        ).status_code == 200
         assert browser.put(f"{API}/accounts/user", json={"password": USER_PASSWORD}).status_code == 409
-        run = browser.post(f"{API}/start").json()["run_id"]
-        assert browser.get(f"{API}/runs/{run}/snapshot", headers=auth).content == content
+        assert start(browser).status_code == 409
+        assert agent_poll(browser, auth).status_code == 200
+        run = start(browser).json()["run_id"]
+        assert browser.get(f"{API}/runs/{run}/snapshot", headers=auth).content == latest
         sign_in(browser, "user")
-        assert browser.get(f"{API}/status").json()["role"] == "admin"
+        assert browser.get(f"{API}/status").json()["worlds"][0]["id"] == world["id"]
+    with create_app(tmp_path / "coordinator", NETWORK).state.store.connection() as db:
+        assert [row["id"] for row in db.execute("SELECT id FROM worlds")] == [world["id"]]
+
+
+def test_world_catalog_requires_admin_and_keeps_generation_options(panel):
+    app, admin = panel
+    status = f"{API}/status"
+    worlds = f"{API}/worlds"
+    assert admin.get(status).json()["worlds"] == []
+    assert admin.post(f"{API}/start").status_code == 422
+    assert start(admin, str(uuid4())).status_code == 404
+    assert admin.post(worlds, json={"name": "  "}).status_code == 422
+    assert admin.post(worlds, json={"name": "Duro", "hardcore": True}).status_code == 422
+    assert admin.post(worlds, json={"name": "Primero"}, headers={"X-CSRF-Token": ""}).status_code == 403
+    assert admin.put(f"{API}/settings", json={"eula": True}).status_code == 200
+    created = create_world(admin, " Aventura ", seed="Semilla original", pvp=False, max_players=7, gamemode="adventure")
+    world_id = created["id"]
+    endpoint = f"{worlds}/{world_id}"
+    assert created["name"] == "Aventura"
+    assert admin.post(worlds, json={"name": "aventura"}).status_code == 409
+    assert admin.patch(endpoint, json={"seed": "Otra"}).status_code == 422
+    assert admin.patch(endpoint, json={"max_players": 101}).status_code == 422
+    assert admin.patch(endpoint, json={"hardcore": True}).status_code == 422
+    assert admin.patch(endpoint, json={"generate_structures": False}).status_code == 200
+    _, auth = enroll(admin, "PC", "127.0.0.2")
+    assert admin.post(f"{API}/accounts", json={"name": "Alex", "password": USER_PASSWORD}).status_code == 201
+
+    with TestClient(app, base_url="https://testserver") as user:
+        sign_in(user, "Alex", USER_PASSWORD)
+        assert user.get(status).json()["worlds"] == [{"id": world_id, "name": "Aventura", "saved_at": None}]
+        assert user.post(worlds, json={"name": "Solo admin"}).status_code == 403
+        assert user.patch(endpoint, json={"archived": True}).status_code == 403
+        assert admin.patch(endpoint, json={"archived": True}).json()["archived"] is True
+        assert user.get(status).json()["worlds"] == []
+        assert start(user, world_id).status_code == 404
+        assert start(admin, world_id).status_code == 409
+        assert admin.patch(endpoint, json={"archived": False}).json()["id"] == world_id
+
+    run = start(admin, world_id).raise_for_status().json()["run_id"]
+    job = Job.model_validate(agent_poll(admin, auth).json()["job"])
+    assert job.settings.seed == "Semilla original" and job.settings.max_players == 7
+    assert job.settings.gamemode == "adventure" and job.settings.pvp is False
+    assert job.settings.generate_structures is False
+    assert admin.patch(endpoint, json={"name": "Aventura editada"}).status_code == 409
+    assert admin.patch(endpoint, json={"archived": True}).status_code == 409
+    assert event(admin, run, auth, "failed").status_code == 200
+    assert admin.patch(endpoint, json={"generate_structures": True}).status_code == 409
+    revised = admin.patch(endpoint, json={
+        "name": "Supervivencia", "hardcore": True, "gamemode": "survival", "difficulty": "hard", "pvp": True,
+    }).raise_for_status().json()
+    assert revised["generation_locked"] and revised["name"] == "Supervivencia"
+    assert start(admin, world_id).status_code == 202
+    new_settings = Job.model_validate(agent_poll(admin, auth).json()["job"]).settings
+    assert new_settings.hardcore and new_settings.pvp and new_settings.difficulty == "hard"
+
+
+def test_worlds_have_independent_snapshots_and_only_one_reservation(panel, tmp_path):
+    app, one = panel
+    assert one.put(f"{API}/settings", json={"eula": True}).status_code == 200
+    worlds = [create_world(one, name) for name in ("Bosque", "Isla")]
+    _, auth_a = enroll(one, "PC A", "127.0.0.2")
+    with TestClient(app, base_url="https://testserver") as two:
+        sign_in(two)
+        _, auth_b = enroll(two, "PC B", "127.0.0.3")
+        competitors = list(zip((one, two), (auth_a, auth_b), worlds))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            starts = list(pool.map(lambda entry: start(entry[0], entry[2]["id"]), competitors))
+        assert sorted(response.status_code for response in starts) == [202, 409]
+        winner = next(index for index, response in enumerate(starts) if response.status_code == 202)
+        client, auth, first = competitors[winner]
+        other, other_auth, second = competitors[1 - winner]
+
+        def finish(run, identity, content):
+            assert event(one, run, identity, "claim").status_code == 200
+            assert event(one, run, identity, "saving").status_code == 200
+            return one.put(f"{API}/runs/{run}/snapshot", content=content, headers=upload_headers(content, identity))
+
+        first_run = starts[winner].json()["run_id"]
+        assert start(client, first["id"]).json()["run_id"] == first_run
+        first_copy = make_world(tmp_path, first["name"])
+        assert finish(first_run, auth, first_copy).status_code == 200
+        second_run = start(other, second["id"]).raise_for_status().json()["run_id"]
+        assert agent_poll(other, other_auth).json()["job"]["snapshot"] is None
+        second_copy = make_world(tmp_path, second["name"])
+        assert finish(second_run, other_auth, second_copy).status_code == 200
+
+        path = f'{API}/worlds/{second["id"]}'
+        saved = one.patch(path, json={"archived": True}).json()["saved_at"]
+        assert saved and one.patch(path, json={"archived": False}).json()["saved_at"] == saved
+        run = start(other, first["id"]).raise_for_status().json()["run_id"]
+        assert other.get(f"{API}/runs/{run}/snapshot", headers=other_auth).content == first_copy
+        assert event(other, run, other_auth, "claim").status_code == 200
+        assert event(other, run, other_auth, "interrupted").status_code == 200
+        assert start(client, second["id"]).status_code == 409
+        assert one.post(f"{API}/runs/{run}/recover", json={"confirmed": True}).status_code == 200
+        assert one.put(
+            f"{API}/runs/{run}/snapshot", content=second_copy, headers=upload_headers(second_copy, other_auth),
+        ).status_code == 410
+        # Retrying a completed upload must not overwrite either world's latest save.
+        assert one.put(
+            f"{API}/runs/{first_run}/snapshot", content=first_copy, headers=upload_headers(first_copy, auth),
+        ).status_code == 200
+        resumed = start(client, second["id"]).raise_for_status().json()
+        assert resumed["run"]["world"]["id"] == second["id"]
+        assert client.get(f'{API}/runs/{resumed["run_id"]}/snapshot', headers=auth).content == second_copy
+
+
+def test_new_jobs_are_never_sent_to_an_agent_without_world_options(panel):
+    _, client = panel
+    configure(client)
+    _, auth = enroll(client, "PC anterior", "127.0.0.2")
+    path = f"{API}/agents/poll"
+    assert client.post(path, headers=auth, json={}).json()["job"] is None
+    assert start(client).status_code == 409
+    assert agent_poll(client, auth).status_code == 200
+    assert start(client).status_code == 202
+    assert client.post(path, headers=auth, json={}).json()["job"] is None
+    assert client.get(f"{API}/status").json()["state"] == "failed"
+    assert agent_poll(client, auth).status_code == 200
+    claimed = start(client).json()["run_id"]
+    assert event(client, claimed, auth, "claim").status_code == 200
+    assert client.post(path, headers=auth, json={}).json()["job"] is None
+    state = client.get(f"{API}/status").json()
+    assert state["state"] == "interrupted" and state["busy"]
+
+
+def test_host_memory_is_private_to_the_user_and_linked_pc(panel):
+    app, admin = panel
+    configure(admin)
+    host_a, auth_a = enroll(admin, "PC A", "127.0.0.2")
+    host_b, auth_b = enroll(admin, "PC B", "127.0.0.3")
+    path_a, path_b = (f"{API}/agents/{host}/memory" for host in (host_a, host_b))
+    accounts = {
+        name: admin.post(f"{API}/accounts", json={"name": name, "password": USER_PASSWORD}).json()["id"]
+        for name in ("Alex", "Clara")
+    }
+    assert admin.put(path_b, json={"memory_mib": 4096}).status_code == 403
+
+    def pair(client, auth):
+        code = admin.post(f"{API}/agents/pairing-code", headers=auth).json()
+        assert client.post(f"{API}/pair", json=code).status_code == 200
+
+    def memory(client):
+        return client.get(f"{API}/status").json()["host_memory"]
+
+    with TestClient(app, base_url="https://testserver") as alex, TestClient(app, base_url="https://testserver") as clara:
+        sign_in(alex, "Alex", USER_PASSWORD)
+        assert alex.put(path_a, json={"memory_mib": 4096}).status_code == 403
+        pair(alex, auth_a)
+        assert memory(alex) == {"memory_mib": None, "default_mib": 1024}
+        for invalid in (1023, 65537, 2048.5):
+            assert alex.put(path_a, json={"memory_mib": invalid}).status_code == 422
+        assert alex.put(path_a, json={}).status_code == 422
+        assert alex.put(path_a, json={"memory_mib": 4096}, headers={"X-CSRF-Token": ""}).status_code == 403
+        assert alex.put(path_a, json={"memory_mib": 4096}).status_code == 200
+
+        pair(alex, auth_b)
+        assert memory(alex)["memory_mib"] is None
+        assert alex.put(path_b, json={"memory_mib": 6144}).status_code == 200
+        assert alex.put(path_a, json={"memory_mib": 2048}).status_code == 403
+
+        sign_in(clara, "Clara", USER_PASSWORD)
+        pair(clara, auth_a)
+        assert memory(clara)["memory_mib"] is None
+        assert clara.put(path_a, json={"memory_mib": 8192}).status_code == 200
+        pair(alex, auth_a)
+        assert memory(alex)["memory_mib"] == 4096
+        assert memory(clara)["memory_mib"] == 8192
+
+        store = app.state.store
+        restarted = create_app(store.database.parent, NETWORK)
+        with TestClient(restarted, base_url="https://testserver") as browser:
+            browser.cookies.update(alex.cookies)
+            assert memory(browser)["memory_mib"] == 4096
+        pair(alex, auth_b)
+        assert memory(alex)["memory_mib"] == 6144
+
+        assert admin.delete(f"{API}/accounts/{accounts['Alex']}").status_code == 200
+        with store.connection() as db:
+            rows = db.execute("SELECT account, memory_mib FROM host_memory").fetchall()
+            assert [tuple(row) for row in rows] == [(accounts["Clara"], 8192)]
+
+
+def test_host_memory_changes_only_apply_to_new_runs(panel, tmp_path):
+    app, admin = panel
+    settings = configure(admin)
+    host, auth = enroll(admin, "PC de Alex", "127.0.0.2")
+    assert admin.post(f"{API}/accounts", json={"name": "Alex", "password": USER_PASSWORD}).status_code == 201
+    memory_path = f"{API}/agents/{host}/memory"
+    java = tmp_path / "java"
+    java.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    java.chmod(0o700)
+    minecraft = Minecraft(str(java), tmp_path)
+
+    def job():
+        return Job.model_validate(agent_poll(admin, auth).json()["job"])
+
+    with TestClient(app, base_url="https://testserver") as user:
+        sign_in(user, "Alex", USER_PASSWORD)
+        pairing = admin.post(f"{API}/agents/pairing-code", headers=auth).json()
+        assert user.post(f"{API}/pair", json=pairing).status_code == 200
+
+        assert start(user).status_code == 202
+        initial = job()
+        assert initial.settings.memory_mib == settings["memory_mib"]
+        with minecraft.launch(initial, tmp_path) as process:
+            assert process.wait(timeout=5) == 0
+        assert "-Xmx1024M" in (tmp_path / "server.log").read_text().splitlines()
+        assert event(admin, initial.id, auth, "claim").status_code == 200
+        assert event(admin, initial.id, auth, "ready").status_code == 200
+
+        assert user.put(memory_path, json={"memory_mib": 4096}).status_code == 200
+        active = start(user)
+        assert active.status_code == 200 and active.json()["run_id"] == initial.id
+        assert job().settings.memory_mib == initial.settings.memory_mib
+        assert user.post(f"{API}/runs/{initial.id}/stop").status_code == 202
+        assert event(admin, initial.id, auth, "saving").status_code == 200
+        world = make_world(tmp_path)
+        assert admin.put(
+            f"{API}/runs/{initial.id}/snapshot", content=world, headers=upload_headers(world, auth),
+        ).status_code == 200
+
+        assert start(user).status_code == 202
+        updated = job()
+        assert updated.settings.model_dump() == {**initial.settings.model_dump(), "memory_mib": 4096}
+        assert updated.snapshot == hashlib.sha256(world).hexdigest()
+        with minecraft.launch(updated, tmp_path) as process:
+            assert process.wait(timeout=5) == 0
+        assert "-Xmx4096M" in (tmp_path / "server.log").read_text().splitlines()
+        assert event(admin, updated.id, auth, "failed").status_code == 200
+
+        assert user.put(memory_path, json={"memory_mib": None}).status_code == 200
+        assert admin.put(f"{API}/settings", json={**settings, "memory_mib": 3072}).status_code == 200
+        assert user.get(f"{API}/status").json()["host_memory"] == {"memory_mib": None, "default_mib": 3072}
+        assert start(user).status_code == 202
+        assert job().settings.memory_mib == 3072
 
 
 def test_two_browsers_concurrent_start_stop_and_restore(panel, tmp_path):
@@ -547,7 +832,7 @@ def test_two_browsers_concurrent_start_stop_and_restore(panel, tmp_path):
         sign_in(two)
         host_b, auth_b = enroll(two, "PC B", "127.0.0.3")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(client.post, f"{API}/start") for client in (one, two)]
+            futures = [pool.submit(start, client) for client in (one, two)]
         starts = [future.result() for future in futures]
         assert sorted(item.status_code for item in starts) == [200, 202]
         assert starts[0].json()["run_id"] == starts[1].json()["run_id"]
@@ -571,13 +856,13 @@ def test_two_browsers_concurrent_start_stop_and_restore(panel, tmp_path):
         bad = one.put(endpoint, content=content[:20], headers=upload_headers(content, winner_auth))
         assert bad.status_code == 400
         assert one.get(f"{API}/status").json()["state"] == "saving"
-        assert one.get(f"{API}/status").json()["saved_at"] is None
+        assert one.get(f"{API}/status").json()["worlds"][0]["saved_at"] is None
         headers = upload_headers(content, winner_auth)
         assert one.put(endpoint, content=content, headers=headers).status_code == 200
         assert one.put(endpoint, content=content, headers=headers).status_code == 200
         assert one.get(f"{API}/status").json()["state"] == "idle"
 
-        next_run = next_client.post(f"{API}/start").json()["run_id"]
+        next_run = start(next_client).json()["run_id"]
         assert next_run != run
         followup = next_client.get(f"{API}/runs/{next_run}/snapshot", headers=next_auth)
         assert followup.content == content
@@ -588,13 +873,13 @@ def test_restarted_coordinator_keeps_run_until_recovery(panel, tmp_path):
     configure(one)
     host, auth = enroll(one, "PC A", "127.0.0.2")
     previous = make_world(tmp_path)
-    first = one.post(f"{API}/start").json()["run_id"]
+    first = start(one).json()["run_id"]
     assert event(one, first, auth, "claim").status_code == 200
     assert event(one, first, auth, "saving").status_code == 200
     assert one.put(
         f"{API}/runs/{first}/snapshot", content=previous, headers=upload_headers(previous, auth)
     ).status_code == 200
-    run = one.post(f"{API}/start").json()["run_id"]
+    run = start(one).json()["run_id"]
     assert event(one, run, auth, "claim").status_code == 200
     assert event(one, run, auth, "ready").status_code == 200
     assert one.post(f"{API}/runs/{run}/stop").status_code == 202
@@ -611,13 +896,13 @@ def test_restarted_coordinator_keeps_run_until_recovery(panel, tmp_path):
         sign_in(two)
         _, next_auth = enroll(two, "PC B", "127.0.0.3")
         assert two.get(f"{API}/status").json()["state"] == "offline"
-        assert two.post(f"{API}/start").json()["run_id"] == run
+        assert start(two).json()["run_id"] == run
         path = f"{API}/runs/{run}/recover"
         assert two.post(path, json={"confirmed": False}).status_code == 422
         assert two.post(path, json={"confirmed": True}).status_code == 200
         upload = two.put(f"{API}/runs/{run}/snapshot", content=previous, headers=upload_headers(previous, auth))
         assert upload.status_code == 410
-        started = two.post(f"{API}/start")
+        started = start(two)
         assert started.status_code == 202
         run_id = started.json()["run_id"]
         assert two.get(f"{API}/runs/{run_id}/snapshot", headers=next_auth).content == previous
@@ -630,13 +915,12 @@ def test_console_resumes_and_keeps_only_the_latest_execution(panel):
     with TestClient(app, base_url="https://testserver") as outsider:
         sign_in(outsider)
         _, other_auth = enroll(outsider, "Otro PC", "127.0.0.3")
-    run = client.post(f"{API}/start").json()["run_id"]
+    run = start(client).json()["run_id"]
     endpoint = f"{API}/runs/{run}/console"
     progress = {"phase": "jar", "bytes": 512, "total": 2048}
-    poll = f"{API}/agents/poll"
-    client.post(poll, headers=other_auth, json={"run": run, "progress": progress})
+    agent_poll(client, other_auth, run=run, progress=progress)
     assert client.get(f"{API}/status").json()["progress"] is None
-    client.post(poll, headers=auth, json={"run": run, "progress": progress})
+    agent_poll(client, auth, run=run, progress=progress)
     assert client.get(f"{API}/status").json()["progress"] == progress
 
     prefix = "Arranque 💎".encode()
@@ -651,7 +935,7 @@ def test_console_resumes_and_keeps_only_the_latest_execution(panel):
     assert client.get(endpoint, params={"before": tail.headers["X-Log-Start"]}).content == prefix
     assert event(client, run, auth, "failed").status_code == 200
     assert client.get(endpoint).content == suffix
-    assert client.post(f"{API}/start").status_code == 202
+    assert start(client).status_code == 202
     assert client.get(endpoint).status_code == 410
     assert not (app.state.store.consoles / run).exists()
 
@@ -663,14 +947,13 @@ def test_console_commands_use_session_and_go_to_the_host_once(panel):
     with TestClient(app, base_url="https://testserver") as other:
         sign_in(other)
         _, other_auth = enroll(other, "Otro PC", "127.0.0.3")
-    run = client.post(f"{API}/start").json()["run_id"]
+    run = start(client).json()["run_id"]
     commands = f"{API}/runs/{run}/commands"
-    poll = f"{API}/agents/poll"
     assert client.post(commands, json={"command": "list"}).status_code == 409
     assert event(client, run, auth, "claim").status_code == 200
     assert event(client, run, auth, "ready").status_code == 200
     assert client.post(commands, json={"command": "list"}).status_code == 409
-    client.post(poll, headers=auth, json={})
+    agent_poll(client, auth)
 
     with TestClient(app, base_url="https://testserver") as browser:
         assert browser.get(f"{API}/runs/{run}/console").status_code == 401
@@ -681,11 +964,11 @@ def test_console_commands_use_session_and_go_to_the_host_once(panel):
 
     first = client.post(commands, json={"command": " /list "}).json()["id"]
     stop = client.post(commands, json={"command": "/minecraft:stop"}).json()["id"]
-    assert client.post(poll, headers=other_auth, json={}).json()["command"] is None
-    assert client.post(poll, headers=auth, json={}).json()["command"] == {"id": first, "command": "list"}
-    assert client.post(poll, headers=auth, json={}).json()["command"] is None
+    assert agent_poll(client, other_auth).json()["command"] is None
+    assert agent_poll(client, auth).json()["command"] == {"id": first, "command": "list"}
+    assert agent_poll(client, auth).json()["command"] is None
     assert client.get(f"{commands}/{first}").json()["status"] == "pending"
-    reply = client.post(poll, headers=auth, json={"written": first}).json()
+    reply = agent_poll(client, auth, written=first).json()
     assert reply["job"]["state"] == "stopping"
     assert reply["command"] is None
     assert client.get(f"{commands}/{first}").json()["status"] == "written"
@@ -710,6 +993,29 @@ def test_archive_blocks_unsafe_path_and_checks_gzip_footer(tmp_path):
     archive.write_bytes(content[:-5])
     with pytest.raises(InvalidSnapshot):
         inspect_archive(archive)
+
+
+def test_saved_hardcore_changes_only_the_world_difficulty_flag(tmp_path):
+    def tag(kind, name, value):
+        return bytes([kind]) + len(name).to_bytes(2, "big") + name + value
+
+    # Preserve unrelated strings in Java's modified UTF-8 encoding byte for byte.
+    field = tag(1, b"hardcore", b"\0")
+    difficulty = tag(10, b"difficulty_settings", field + b"\0")
+    unrelated = tag(8, b"LevelName", b"\0\2\xc0\x80") + field
+    root = tag(10, b"", tag(10, b"Data", unrelated + difficulty + b"\0") + b"\0")
+    level = tmp_path / "level.dat"
+    level.write_bytes(gzip.compress(root))
+    set_saved_hardcore(level, True)
+    enabled_difficulty = difficulty.replace(field, field[:-1] + b"\1")
+    assert gzip.decompress(level.read_bytes()) == root.replace(difficulty, enabled_difficulty)
+    set_saved_hardcore(level, False)
+    assert gzip.decompress(level.read_bytes()) == root
+    invalid = gzip.compress(root[:root.index(difficulty)])
+    level.write_bytes(invalid)
+    with pytest.raises(InvalidLevel, match="hardcore"):
+        set_saved_hardcore(level, True)
+    assert level.read_bytes() == invalid
 
 
 @pytest.mark.parametrize("total", [5, None])

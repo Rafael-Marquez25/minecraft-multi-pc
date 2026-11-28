@@ -10,8 +10,11 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from .protocol import (
-    COMMAND_LIFETIME, CONSOLE_PAGE, OFFLINE_AFTER, VERSION, AgentReport, Settings,
+    COMMAND_LIFETIME, CONSOLE_PAGE, OFFLINE_AFTER, VERSION, AgentReport, GlobalSettings,
+    Settings, WorldOptions,
     sync_directory, token, token_digest,
 )
 
@@ -33,22 +36,32 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE TABLE IF NOT EXISTS agents (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, digest TEXT UNIQUE NOT NULL,
-    address TEXT, seen REAL
+    address TEXT, seen REAL, world_options INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS browsers (
     digest TEXT PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts(id),
     agent TEXT NOT NULL REFERENCES agents(id), expires REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS host_memory (
+    account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    memory_mib INTEGER NOT NULL, PRIMARY KEY (account, agent)
+);
 CREATE TABLE IF NOT EXISTS codes (
     digest TEXT PRIMARY KEY, kind TEXT NOT NULL,
     agent TEXT REFERENCES agents(id), expires REAL NOT NULL
 );
-CREATE TABLE IF NOT EXISTS instance (
-    id INTEGER PRIMARY KEY CHECK (id = 1), settings TEXT NOT NULL,
-    snapshot TEXT, saved_at REAL
+CREATE TABLE IF NOT EXISTS coordinator_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1), settings TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worlds (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, options TEXT NOT NULL,
+    snapshot TEXT, saved_at REAL, archived INTEGER NOT NULL DEFAULT 0,
+    generation_locked INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, agent TEXT NOT NULL REFERENCES agents(id),
+    world TEXT NOT NULL REFERENCES worlds(id), requires_world_options INTEGER NOT NULL DEFAULT 1,
     address TEXT NOT NULL, settings TEXT NOT NULL, base TEXT,
     state TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1, reason TEXT, result TEXT,
@@ -96,9 +109,12 @@ class Store:
                 db.execute("BEGIN IMMEDIATE")
                 self.migrate_accounts(db)
                 db.execute(
-                    "INSERT OR IGNORE INTO instance (id, settings) VALUES (1, ?)",
-                    (Settings().model_dump_json(),),
+                    "INSERT OR IGNORE INTO coordinator_settings (id, settings) VALUES (1, ?)",
+                    (GlobalSettings().model_dump_json(),),
                 )
+                self.migrate_worlds(db)
+                if db.execute("PRAGMA foreign_key_check").fetchone():
+                    raise sqlite3.IntegrityError("La migración no conserva las referencias de la base de datos.")
 
     @staticmethod
     def migrate_accounts(db: sqlite3.Connection) -> None:
@@ -111,8 +127,33 @@ class Store:
         db.execute(f"INSERT INTO accounts_new (id, name, password, role) SELECT id, name, password, {role} FROM accounts")
         db.execute("DROP TABLE accounts")
         db.execute("ALTER TABLE accounts_new RENAME TO accounts")
-        if db.execute("PRAGMA foreign_key_check").fetchone():
-            raise sqlite3.IntegrityError("La migración de cuentas no conserva las referencias de la base de datos.")
+
+    @staticmethod
+    def migrate_worlds(db: sqlite3.Connection) -> None:
+        if not db.execute("SELECT 1 FROM pragma_table_info('agents') WHERE name = 'world_options'").fetchone():
+            db.execute("ALTER TABLE agents ADD COLUMN world_options INTEGER NOT NULL DEFAULT 0")
+        if not db.execute("SELECT 1 FROM pragma_table_info('runs') WHERE name = 'world'").fetchone():
+            db.execute("ALTER TABLE runs ADD COLUMN world TEXT REFERENCES worlds(id)")
+            db.execute("ALTER TABLE runs ADD COLUMN requires_world_options INTEGER NOT NULL DEFAULT 0")
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'instance'").fetchone():
+            return
+        instance = db.execute("SELECT settings, snapshot, saved_at FROM instance WHERE id = 1").fetchone()
+        if instance:
+            legacy_settings, snapshot, saved_at = instance
+            settings = json.loads(legacy_settings)
+            global_settings = GlobalSettings.model_validate({
+                name: settings[name] for name in GlobalSettings.model_fields if name in settings
+            })
+            options = WorldOptions.model_validate(settings)
+            world = str(uuid.uuid4())
+            locked = bool(snapshot or db.execute("SELECT 1 FROM runs LIMIT 1").fetchone())
+            db.execute("UPDATE coordinator_settings SET settings = ? WHERE id = 1", (global_settings.model_dump_json(),))
+            db.execute(
+                "INSERT INTO worlds (id, name, options, snapshot, saved_at, generation_locked) VALUES (?, ?, ?, ?, ?, ?)",
+                (world, "Mundo actual", options.model_dump_json(), snapshot, saved_at, locked),
+            )
+            db.execute("UPDATE runs SET world = ? WHERE world IS NULL", (world,))
+        db.execute("DROP TABLE instance")
 
     @contextmanager
     def connection(self, *, write: bool = False):
@@ -307,6 +348,26 @@ class Store:
         return row["agent"] if row else None
 
     @staticmethod
+    def host_memory_override(db: sqlite3.Connection, account: int, agent: str) -> int | None:
+        row = db.execute(
+            "SELECT memory_mib FROM host_memory WHERE account = ? AND agent = ?", (account, agent),
+        ).fetchone()
+        return row["memory_mib"] if row else None
+
+    def set_host_memory(self, account: int, browser: str, agent: str, memory_mib: int | None) -> None:
+        with self.connection(write=True) as db:
+            if self.browser_agent(db, account, browser) != agent:
+                raise Problem("Solo puedes ajustar la RAM del PC vinculado a este navegador.", 403)
+            if memory_mib is None:
+                db.execute("DELETE FROM host_memory WHERE account = ? AND agent = ?", (account, agent))
+            else:
+                db.execute(
+                    "INSERT INTO host_memory (account, agent, memory_mib) VALUES (?, ?, ?) "
+                    "ON CONFLICT(account, agent) DO UPDATE SET memory_mib = excluded.memory_mib",
+                    (account, agent, memory_mib),
+                )
+
+    @staticmethod
     def active(db: sqlite3.Connection) -> sqlite3.Row | None:
         return db.execute("SELECT * FROM runs WHERE active = 1").fetchone()
 
@@ -318,22 +379,92 @@ class Store:
     def online(seen: float | None) -> bool:
         return seen is not None and time.time() - seen < OFFLINE_AFTER
 
+    @staticmethod
+    def worlds_for_account(db: sqlite3.Connection, account: int, world_id: str | None = None) -> sqlite3.Cursor:
+        return db.execute(
+            "SELECT worlds.* FROM worlds JOIN accounts ON accounts.id = ? "
+            "WHERE (accounts.role = 'admin' OR worlds.archived = 0) AND (? IS NULL OR worlds.id = ?) "
+            "ORDER BY worlds.archived, worlds.name, worlds.id",
+            (account, world_id, world_id),
+        )
+
+    @classmethod
+    def require_world(cls, db: sqlite3.Connection, account: int, world_id: str) -> sqlite3.Row:
+        world = cls.worlds_for_account(db, account, world_id).fetchone()
+        if world is None:
+            raise Problem("El mundo no está disponible.", 404)
+        return world
+
+    @staticmethod
+    def world_summary(world: sqlite3.Row) -> dict:
+        return {"id": world["id"], "name": world["name"], "saved_at": world["saved_at"]}
+
+    @classmethod
+    def world_details(cls, world: sqlite3.Row) -> dict:
+        return {
+            **cls.world_summary(world),
+            "archived": bool(world["archived"]),
+            "generation_locked": bool(world["generation_locked"]),
+            "options": WorldOptions.model_validate_json(world["options"]).model_dump(),
+        }
+
+    def create_world(self, account: int, name: str, options: WorldOptions) -> dict:
+        with self.connection(write=True) as db:
+            world_id = str(uuid.uuid4())
+            self.write_world(db, "INSERT INTO worlds (name, options, id) VALUES (?, ?, ?)", name, options, world_id)
+            return self.world_details(self.require_world(db, account, world_id))
+
+    @staticmethod
+    def write_world(db: sqlite3.Connection, statement: str, name: str, options: WorldOptions, world_id: str) -> None:
+        try:
+            db.execute(statement, (name, options.model_dump_json(), world_id))
+        except sqlite3.IntegrityError as error:
+            if error.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                raise
+            raise Problem("Ya hay un mundo con ese nombre.") from error
+
+    def update_world(
+        self, account: int, world_id: str, *, name: str | None, changes: dict, archived: bool | None,
+    ) -> dict:
+        with self.connection(write=True) as db:
+            world = self.require_world(db, account, world_id)
+            run = self.active(db)
+            if run and run["world"] == world_id:
+                raise Problem("Detén este mundo y espera a que termine el guardado.")
+            if archived is not None:
+                db.execute("UPDATE worlds SET archived = ? WHERE id = ?", (archived, world_id))
+            else:
+                previous = WorldOptions.model_validate_json(world["options"])
+                structures = changes.get("generate_structures", previous.generate_structures)
+                if world["generation_locked"] and structures != previous.generate_structures:
+                    raise Problem("La generación de estructuras queda fijada desde el primer arranque.")
+                try:
+                    options = WorldOptions.model_validate({**previous.model_dump(), **changes})
+                except ValidationError as error:
+                    raise Problem("Hardcore requiere supervivencia y dificultad difícil.", 422) from error
+                updated_name = name if name is not None else world["name"]
+                self.write_world(db, "UPDATE worlds SET name = ?, options = ? WHERE id = ?",
+                                 updated_name, options, world_id)
+            return self.world_details(self.require_world(db, account, world_id))
+
     def overview(self, account: int, browser: str, *, admin: bool) -> dict:
         with self.connection() as db:
             paired = self.browser_agent(db, account, browser)
-            instance = db.execute("SELECT * FROM instance").fetchone()
+            worlds = {row["id"]: row for row in self.worlds_for_account(db, account)}
             agents = [
                 {"id": row["id"], "name": row["name"], "address": row["address"],
-                 "online": self.online(row["seen"])}
+                 "online": self.online(row["seen"]), "world_options": bool(row["world_options"])}
                 for row in db.execute("SELECT * FROM agents ORDER BY name, id")
             ]
             run = self.active(db)
             latest = self.latest(db)
+            if latest and latest["world"] not in worlds:
+                latest = None
             activity = db.execute("SELECT progress FROM run_activity WHERE run = ?", (latest["id"],)).fetchone() if latest else None
             visible = run or (latest if latest and latest["state"] == "failed" else None)
             state = "idle"
             current = None
-            if visible:
+            if visible and visible["world"] in worlds:
                 host = next(agent for agent in agents if agent["id"] == visible["agent"])
                 state = visible["state"] if not run or host["online"] else "offline"
                 config = Settings.model_validate_json(visible["settings"])
@@ -341,15 +472,21 @@ class Store:
                     "id": visible["id"], "host": host["name"], "agent": host["id"],
                     "state": visible["state"], "reason": visible["reason"],
                     "endpoint": f'{visible["address"]}:{config.port}' if state == "running" else None,
+                    "world": self.world_summary(worlds[visible["world"]]),
                 }
-            settings = Settings.model_validate_json(instance["settings"])
+            settings = self.global_settings(db)
+            describe_world = self.world_details if admin else self.world_summary
             overview = {
                 "state": state, "run": current, "paired": paired,
                 "agents": agents if admin else [host for host in agents if host["id"] == paired],
                 "settings": settings.model_dump() if admin else {"version": settings.version, "eula": settings.eula},
-                "saved_at": instance["saved_at"], "busy": run is not None,
+                "worlds": [describe_world(world) for world in worlds.values()],
+                "busy": run is not None,
                 "progress": json.loads(activity["progress"]) if state == "starting" and activity and activity["progress"] else None,
-                "console": {"run": latest["id"], "commands": admin and state == "running" and activity is not None} if latest else None,
+                "console": {
+                    "run": latest["id"], "world": worlds[latest["world"]]["name"],
+                    "commands": admin and state == "running" and activity is not None,
+                } if latest else None,
             }
             if admin:
                 overview["network"] = str(self.network)
@@ -357,19 +494,25 @@ class Store:
                     "SELECT id, name FROM accounts WHERE role = 'user' ORDER BY name"
                 )]
                 overview["user_configured"] = any(user["name"] == "user" for user in overview["users"])
+            elif paired is not None:
+                overview["host_memory"] = {
+                    "memory_mib": self.host_memory_override(db, account, paired),
+                    "default_mib": settings.memory_mib,
+                }
             return overview
 
-    def update_settings(self, settings: Settings) -> None:
+    @staticmethod
+    def global_settings(db: sqlite3.Connection) -> GlobalSettings:
+        row = db.execute("SELECT settings FROM coordinator_settings WHERE id = 1").fetchone()
+        return GlobalSettings.model_validate_json(row["settings"])
+
+    def update_settings(self, settings: GlobalSettings) -> None:
         if settings.version != VERSION:
             raise Problem("Solo está disponible Minecraft Java 26.3.", 400)
         with self.connection(write=True) as db:
             if self.active(db):
                 raise Problem("Detén el servidor y espera a que termine el guardado.")
-            instance = db.execute("SELECT * FROM instance").fetchone()
-            previous = Settings.model_validate_json(instance["settings"])
-            if instance["snapshot"] and settings.seed != previous.seed:
-                raise Problem("La semilla está fijada para este mundo.", 400)
-            db.execute("UPDATE instance SET settings = ?", (settings.model_dump_json(),))
+            db.execute("UPDATE coordinator_settings SET settings = ? WHERE id = 1", (settings.model_dump_json(),))
 
     def set_address(self, agent: str, address: str) -> None:
         ip = ipaddress.ip_address(address)
@@ -383,11 +526,16 @@ class Store:
             if not updated.rowcount:
                 raise Problem("No se encontró el agente.", 404)
 
-    def start(self, account: int, browser: str) -> tuple[str, bool]:
+    def start(self, account: int, browser: str, world_id: str) -> tuple[str, bool]:
         with self.connection(write=True) as db:
+            world = self.require_world(db, account, world_id)
+            if world["archived"]:
+                raise Problem("Restaura este mundo antes de iniciarlo.")
             run = self.active(db)
             if run:
-                return run["id"], False
+                if run["world"] == world_id:
+                    return run["id"], False
+                raise Problem("Ya hay otro mundo en uso. Espera a que termine el guardado.")
             agent = self.browser_agent(db, account, browser)
             if not agent:
                 raise Problem("Vincula este navegador con el agente de tu PC.")
@@ -396,17 +544,23 @@ class Store:
                 raise Problem("El agente vinculado está sin conexión.")
             if not host["address"] or ipaddress.IPv4Address(host["address"]) not in self.network:
                 raise Problem(f"Guarda una dirección del agente en la red {self.network} antes de iniciar.")
-            instance = db.execute("SELECT * FROM instance").fetchone()
-            settings = Settings.model_validate_json(instance["settings"])
-            if not settings.eula:
+            if not host["world_options"]:
+                raise Problem("Actualiza el agente de este PC para iniciar mundos.")
+            global_settings = self.global_settings(db)
+            if not global_settings.eula:
                 raise Problem("Acepta la EULA en los ajustes antes de iniciar.")
+            settings = Settings.model_validate({**global_settings.model_dump(), **json.loads(world["options"])})
+            memory_mib = self.host_memory_override(db, account, agent)
+            if memory_mib is not None:
+                settings.memory_mib = memory_mib
             previous = self.latest(db)
             run_id = str(uuid.uuid4())
             db.execute(
-                "INSERT INTO runs (id, agent, address, settings, base, state, created) "
-                "VALUES (?, ?, ?, ?, ?, 'starting', ?)",
-                (run_id, agent, host["address"], instance["settings"], instance["snapshot"], time.time()),
+                "INSERT INTO runs (id, agent, world, requires_world_options, address, settings, base, state, created) "
+                "VALUES (?, ?, ?, 1, ?, ?, ?, 'starting', ?)",
+                (run_id, agent, world_id, host["address"], settings.model_dump_json(), world["snapshot"], time.time()),
             )
+            db.execute("UPDATE worlds SET generation_locked = 1 WHERE id = ?", (world_id,))
             db.execute("DELETE FROM run_activity")
             db.execute("DELETE FROM console_commands")
         if previous:
@@ -417,9 +571,10 @@ class Store:
                 pass
         return run_id, True
 
-    def stop(self, run_id: str) -> None:
+    def stop(self, run_id: str, account: int) -> None:
         with self.connection(write=True) as db:
             run = self.require_run(db, run_id)
+            self.require_world(db, account, run["world"])
             self.request_stop(db, run)
 
     @staticmethod
@@ -441,10 +596,18 @@ class Store:
     def poll(self, agent: str, report: AgentReport | None) -> dict:
         with self.connection(write=True) as db:
             now = time.time()
-            db.execute("UPDATE agents SET seen = ? WHERE id = ?", (now, agent))
+            world_options = bool(report and report.world_options)
+            db.execute("UPDATE agents SET seen = ?, world_options = ? WHERE id = ?", (now, world_options, agent))
             latest = self.latest(db)
             run = self.active(db)
             result = {"job": None, "latest": latest["id"] if latest else None, "console": None, "command": None}
+            if run and run["agent"] == agent and run["requires_world_options"] and not world_options:
+                db.execute(
+                    "UPDATE runs SET state = ?, active = ?, reason = ? WHERE id = ?",
+                    ("interrupted" if run["claimed"] else "failed", run["claimed"],
+                     "Actualiza el agente de este PC para iniciar mundos.", run["id"]),
+                )
+                return result
             if latest and latest["agent"] == agent and report is not None:
                 result["console"] = latest["id"]
                 if report.written:
@@ -476,11 +639,12 @@ class Store:
                 }
             return result
 
-    def read_console(self, run_id: str, before: int | None, after: int | None) -> tuple[bytes, int, int]:
+    def read_console(self, run_id: str, before: int | None, after: int | None, account: int) -> tuple[bytes, int, int]:
         with self.connection() as db:
             latest = self.latest(db)
             if not latest or latest["id"] != run_id:
                 raise Problem("La consola de esa ejecución ya no está disponible.", 410)
+            self.require_world(db, account, latest["world"])
         try:
             with (self.consoles / run_id).open("rb") as log:
                 size = os.fstat(log.fileno()).st_size
@@ -627,7 +791,10 @@ class Store:
             target = self.snapshots / f"{digest}.tar.gz"
             archive.replace(target)
             sync_directory(self.snapshots)
-            db.execute("UPDATE instance SET snapshot = ?, saved_at = ?", (digest, time.time()))
+            db.execute(
+                "UPDATE worlds SET snapshot = ?, saved_at = ? WHERE id = (SELECT world FROM runs WHERE id = ?)",
+                (digest, time.time(), run_id),
+            )
             db.execute(
                 "UPDATE runs SET state = 'done', active = 0, result = ? WHERE id = ?",
                 (digest, run_id),

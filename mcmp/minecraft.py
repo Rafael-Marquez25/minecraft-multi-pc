@@ -4,10 +4,12 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 from pathlib import Path
 
 import httpx
 
+from .level import InvalidLevel, set_saved_hardcore
 from .protocol import JAVA_VERSION, SERVER_SHA1, SERVER_URL, VERSION, Job, transfer_size
 from .snapshots import digest_file
 
@@ -115,6 +117,11 @@ class Minecraft:
         settings = job.settings
         if settings.version != VERSION or not settings.eula:
             raise MinecraftError("Revisa la versión y la aceptación de la EULA en el panel.")
+        if job.snapshot:
+            try:
+                set_saved_hardcore(directory / "world" / "level.dat", settings.hardcore)
+            except InvalidLevel as error:
+                raise MinecraftError(str(error)) from error
         properties = {
             "server-ip": str(job.address),
             "server-port": str(settings.port),
@@ -122,13 +129,16 @@ class Minecraft:
             "level-seed": properties_value(settings.seed),
             "difficulty": settings.difficulty,
             "max-players": str(settings.max_players),
+            "gamemode": settings.gamemode,
+            "hardcore": str(settings.hardcore).lower(),
+            "generate-structures": str(settings.generate_structures).lower(),
             "online-mode": "true",
             "white-list": "false",
             "enforce-whitelist": "false",
             "enable-status": "true",
             "enable-rcon": "false",
             "enable-query": "false",
-            "enable-management-server": "false",
+            "management-server-enabled": "false",
         }
         (directory / "server.properties").write_text(
             "".join(f"{name}={value}\n" for name, value in properties.items()), encoding="ascii"
@@ -176,6 +186,29 @@ class Minecraft:
             os.write(descriptor, line)
         finally:
             os.set_blocking(descriptor, True)
+
+    def apply_pvp(self, job: Job, process: subprocess.Popen, log_path: Path) -> None:
+        if job.settings.pvp is None:
+            return
+        value = str(job.settings.pvp).lower()
+        deadline = time.monotonic() + 10
+        confirmation = f"[Server thread/INFO]: System chat: Game rule pvp is now set to {value}".encode("ascii")
+        try:
+            with log_path.open("rb") as log:
+                log.seek(0, os.SEEK_END)
+                self.send_command(process, f"gamerule minecraft:pvp {value}")
+                while process.poll() is None and time.monotonic() < deadline:
+                    position = log.tell()
+                    line = log.readline()
+                    if line.endswith(b"\n"):
+                        if line.rstrip().endswith(confirmation):
+                            return
+                    else:
+                        log.seek(position)
+                        time.sleep(0.1)
+        except OSError as error:
+            raise MinecraftError("No se pudo configurar la regla de PvP.") from error
+        raise MinecraftError("Minecraft no confirmó la regla de PvP. Consulta server.log en el anfitrión.")
 
     @staticmethod
     def stop(process: subprocess.Popen) -> bool:

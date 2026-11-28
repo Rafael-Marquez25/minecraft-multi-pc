@@ -137,6 +137,9 @@ code { font-family: "IBM Plex Mono", ui-monospace, monospace; overflow-wrap: any
 .facts div + div { padding-left: 1rem; border-left: 1px solid var(--line); }
 .facts dt { font-size: .84rem; color: var(--muted); }
 .facts dd { margin: .28rem 0 0; overflow-wrap: anywhere; font-weight: 650; }
+#run-world-fact { grid-column: 1 / -1; border-bottom: 1px solid var(--line); }
+#run-world-fact + div { padding-left: 0; border-left: 0; }
+#world-picker { margin-top: .85rem; }
 .endpoint { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: .7rem; background: var(--field); border: 1px solid #49695e; border-radius: .45rem; padding: .65rem .8rem; margin-bottom: 1rem; }
 .endpoint code { display: block; color: var(--mint); font-size: clamp(1rem, 3.5vw, 1.3rem); margin-top: .15rem; }
 .actions { display: flex; flex-wrap: wrap; gap: .65rem; }
@@ -145,7 +148,7 @@ code { font-family: "IBM Plex Mono", ui-monospace, monospace; overflow-wrap: any
 .error, .feedback.error { color: var(--danger); }
 .notice { margin-bottom: 1rem; }
 .device-name { margin: .95rem 0 .2rem; font-weight: 750; font-size: 1.22rem; overflow-wrap: anywhere; }
-.device details { border-top: 1px solid var(--line); margin-top: .85rem; padding-top: .7rem; }
+.device details, .host-memory { border-top: 1px solid var(--line); margin-top: .85rem; padding-top: .7rem; }
 summary { cursor: pointer; color: var(--copy); font-weight: 600; }
 details[open] > summary { margin-bottom: .7rem; }
 details > button, .token-field { margin-top: .65rem; }
@@ -183,6 +186,20 @@ details > button, .token-field { margin-top: .65rem; }
 .users-list li { display: grid; gap: .5rem; padding: .75rem 0; border-bottom: 1px solid var(--line); }
 .user-name { overflow-wrap: anywhere; font-weight: 650; }
 .users-list .actions button { font-size: .85rem; }
+.world-management { margin: 1rem 0; }
+.world-heading, .worlds-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem 1rem;
+  flex-wrap: wrap;
+}
+.worlds-list { padding: 0; margin: .9rem 0 0; list-style: none; border-top: 1px solid var(--line); }
+.worlds-list li { padding: .75rem 0; border-bottom: 1px solid var(--line); }
+.worlds-list .muted { margin-top: .2rem; font-size: .85rem; }
+.worlds-list .actions, #world-dialog .actions { margin-top: 0; }
+.world-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
+.world-form-grid > label { align-content: space-between; }
 .stack { display: grid; gap: .7rem; }
 .stack > button { justify-self: start; }
 fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
@@ -202,6 +219,7 @@ input:not([type="checkbox"]), select {
 #settings-form .check { margin: 1rem 0; }
 input[type="checkbox"] { margin: .2em 0 0; width: 1rem; height: 1rem; flex: none; accent-color: var(--accent); }
 dialog { background: var(--panel); color: var(--copy); border: 1px solid #647782; border-radius: .65rem; padding: 1.3rem; max-width: min(29rem, calc(100% - 2rem)); }
+#world-dialog { width: min(36rem, calc(100% - 2rem)); max-width: none; }
 dialog::backdrop { background: #0b111cbb; }
 @media (max-width: 760px) {
   .overview-grid, .settings-grid { grid-template-columns: minmax(0, 1fr); }
@@ -210,5 +228,5 @@ dialog::backdrop { background: #0b111cbb; }
 @media (max-width: 365px) {
   .topbar-inner { align-items: flex-start; }
   .account { gap: .1rem; }
-  .form-grid { grid-template-columns: 1fr; }
+  .form-grid, .world-form-grid { grid-template-columns: 1fr; }
 }

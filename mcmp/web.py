@@ -19,10 +19,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from starlette.requests import ClientDisconnect
 
-from .protocol import API_PREFIX, CONSOLE_PAGE, MAX_SNAPSHOT_BYTES, AgentReport, Settings
+from .protocol import (
+    API_PREFIX, CONSOLE_PAGE, MAX_SNAPSHOT_BYTES, AgentReport, Difficulty, GameMode, GlobalSettings,
+    MemoryMiB, PlayerLimit, WorldName, WorldOptions,
+)
 from .snapshots import InvalidSnapshot, inspect_archive
 from .store import AUTOMATIC_ENROLLMENT, BROWSER_AGE, SESSION_AGE, Problem, Store
 
@@ -60,6 +63,39 @@ class Enrollment(Code):
 
 class Address(BaseModel):
     address: IPv4Address
+
+
+class HostMemory(BaseModel):
+    memory_mib: MemoryMiB | None
+
+
+class NewWorld(WorldOptions, extra="forbid"):
+    name: WorldName
+    pvp: bool = True
+
+
+class WorldChanges(BaseModel, extra="forbid"):
+    name: WorldName | None = None
+    difficulty: Difficulty | None = None
+    max_players: PlayerLimit | None = None
+    gamemode: GameMode | None = None
+    hardcore: bool | None = None
+    pvp: bool | None = None
+    generate_structures: bool | None = None
+    archived: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_changes(self):
+        changes = self.model_dump(exclude_unset=True)
+        if not changes or any(value is None for value in changes.values()):
+            raise ValueError("Introduce un valor válido para los ajustes del mundo.")
+        if "archived" in changes and len(changes) != 1:
+            raise ValueError("Archiva o restaura el mundo en una operación independiente.")
+        return self
+
+
+class StartWorld(BaseModel, extra="forbid"):
+    world_id: UUID
 
 
 class Event(BaseModel):
@@ -142,9 +178,16 @@ def create_app(
             "name": "usuario", "password": "contraseña", "address": "IPv4", "code": "código",
             "memory_mib": "RAM", "port": "puerto", "seed": "semilla", "max_players": "jugadores",
             "command": "comando",
-            "difficulty": "dificultad",
+            "difficulty": "dificultad", "gamemode": "modo de juego", "hardcore": "hardcore",
+            "pvp": "PvP", "generate_structures": "generación de estructuras", "world_id": "mundo",
         }
-        fields = list(dict.fromkeys(labels.get(item["loc"][-1], "solicitud") for item in error.errors()))
+        errors = error.errors()
+        cause = errors[0].get("ctx", {}).get("error")
+        if errors[0]["type"] == "value_error" and isinstance(cause, ValueError):
+            return JSONResponse({"detail": str(cause)}, status_code=422)
+        fields = list(dict.fromkeys(
+            labels.get(item["loc"][-1], "solicitud") if item["loc"] else "solicitud" for item in errors
+        ))
         return JSONResponse({"detail": f'Revisa los campos: {", ".join(fields)}.'}, status_code=422)
 
     def browser_origin(request: Request) -> None:
@@ -267,13 +310,33 @@ def create_app(
         return {"ok": True}
 
     @app.put(f"{API_PREFIX}/settings")
-    def settings(values: Settings, row=Depends(admin_edit)):
+    def settings(values: GlobalSettings, row=Depends(admin_edit)):
         store.update_settings(values)
         return {"ok": True}
+
+    @app.post(f"{API_PREFIX}/worlds", status_code=201)
+    def create_world(values: NewWorld, row=Depends(admin_edit)):
+        options = WorldOptions.model_validate(values.model_dump(exclude={"name"}))
+        return store.create_world(row["account"], values.name, options)
+
+    @app.patch(f"{API_PREFIX}/worlds/{{world_id}}")
+    def update_world(world_id: UUID, values: WorldChanges, row=Depends(admin_edit)):
+        return store.update_world(
+            row["account"], str(world_id), name=values.name, archived=values.archived,
+            changes=values.model_dump(exclude_unset=True, exclude={"name", "archived"}),
+        )
 
     @app.put(f"{API_PREFIX}/agents/{{agent_id}}/address")
     def address(agent_id: UUID, values: Address, row=Depends(admin_edit)):
         store.set_address(str(agent_id), str(values.address))
+        return {"ok": True}
+
+    @app.put(f"{API_PREFIX}/agents/{{agent_id}}/memory")
+    def host_memory(request: Request, agent_id: UUID, values: HostMemory, row=Depends(edit)):
+        if row["role"] != "user":
+            raise Problem("Configura la RAM predeterminada en Ajustes de la partida.", 403)
+        browser = request.cookies.get(browser_cookie(row), "")
+        store.set_host_memory(row["account"], browser, str(agent_id), values.memory_mib)
         return {"ok": True}
 
     @app.post(f"{API_PREFIX}/enrollment-code")
@@ -294,9 +357,9 @@ def create_app(
         return {"ok": True}
 
     @app.post(f"{API_PREFIX}/start")
-    def start(request: Request, response: Response, row=Depends(edit)):
+    def start(request: Request, response: Response, values: StartWorld, row=Depends(edit)):
         browser = request.cookies.get(browser_cookie(row), "")
-        run, created = store.start(row["account"], browser)
+        run, created = store.start(row["account"], browser, str(values.world_id))
         response.status_code = 202 if created else 200
         return {
             **store.overview(row["account"], browser, admin=row["role"] == "admin"),
@@ -305,7 +368,7 @@ def create_app(
 
     @app.post(f"{API_PREFIX}/runs/{{run_id}}/stop", status_code=202)
     def stop(run_id: UUID, row=Depends(edit)):
-        store.stop(str(run_id))
+        store.stop(str(run_id), row["account"])
         return {"ok": True}
 
     @app.post(f"{API_PREFIX}/runs/{{run_id}}/recover")
@@ -334,7 +397,7 @@ def create_app(
                 after: int | None = Query(None, ge=0), row=Depends(session)):
         if before is not None and after is not None:
             raise Problem("Elige una sola posición del registro.", 400)
-        content, start, end = store.read_console(str(run_id), before, after)
+        content, start, end = store.read_console(str(run_id), before, after, row["account"])
         return Response(content, media_type="application/octet-stream", headers={
             "X-Log-Start": str(start), "X-Log-End": str(end),
         })

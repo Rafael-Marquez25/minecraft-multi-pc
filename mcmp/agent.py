@@ -149,7 +149,7 @@ class Agent:
             try:
                 with self._lock:
                     written = self._written
-                    report = {**self._progress, "written": written}
+                    report = {**self._progress, "written": written, "world_options": True}
                 requested = time.monotonic()
                 response = self.coordinator.call("agents/poll", report)
                 job = response["job"]
@@ -283,14 +283,14 @@ class Agent:
         except OSError as error:
             log.warning("No se pudo enlazar el log de Minecraft: %s", error)
         try:
-            phase, reason = self.supervise(job, process)
+            phase, reason = self.supervise(job, process, game / "server.log")
         finally:
             self.minecraft.terminate(process)
         journal.save(phase, reason)
         if phase in {"failed", "interrupted"}:
             self.coordinator.event(job, phase, reason)
 
-    def supervise(self, job: Job, process) -> tuple[str, str | None]:
+    def supervise(self, job: Job, process, log_path: Path) -> tuple[str, str | None]:
         deadline = time.monotonic() + START_TIMEOUT
         ready = False
         announced = False
@@ -306,6 +306,11 @@ class Agent:
                 return "interrupted", "Minecraft no confirmó un cierre normal. El mundo local se conserva."
             if not ready:
                 ready = self.minecraft.ready(job)
+                if ready:
+                    try:
+                        self.minecraft.apply_pvp(job, process, log_path)
+                    except MinecraftError as error:
+                        return "failed", str(error)
                 if not ready and time.monotonic() >= deadline:
                     return "failed", "Minecraft no respondió a tiempo. Consulta server.log en el anfitrión."
             if ready and not announced:

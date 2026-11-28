@@ -3,10 +3,10 @@ import os
 import secrets
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import Literal, Mapping
+from typing import Annotated, Literal, Mapping
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 VERSION = "26.3"
 JAVA_VERSION = 25
@@ -20,16 +20,40 @@ MAX_EXPANDED_BYTES = 32 * 1024**3
 CHUNK_SIZE = 1024 * 1024
 CONSOLE_PAGE = 64 * 1024
 COMMAND_LIFETIME = 15
+MemoryMiB = Annotated[int, Field(ge=1024, le=65536)]
+WorldName = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80, pattern=r"^[^\x00-\x1f\x7f]+$"),
+]
+Difficulty = Literal["peaceful", "easy", "normal", "hard"]
+GameMode = Literal["survival", "creative", "adventure", "spectator"]
+PlayerLimit = Annotated[int, Field(ge=1, le=100)]
 
 
-class Settings(BaseModel):
+class GlobalSettings(BaseModel, extra="forbid"):
     version: str = VERSION
-    memory_mib: int = Field(default=2048, ge=1024, le=65536)
+    memory_mib: MemoryMiB = 2048
     port: int = Field(default=25565, ge=1024, le=65535)
-    seed: str = Field(default="", max_length=128, pattern=r"^[^\x00-\x1f\x7f]*$")
-    difficulty: str = Field(default="normal", pattern=r"^(peaceful|easy|normal|hard)$")
-    max_players: int = Field(default=4, ge=1, le=100)
     eula: bool = False
+
+
+class WorldOptions(BaseModel):
+    seed: str = Field(default="", max_length=128, pattern=r"^[^\x00-\x1f\x7f]*$")
+    difficulty: Difficulty = "normal"
+    max_players: PlayerLimit = 4
+    gamemode: GameMode = "survival"
+    hardcore: bool = False
+    pvp: bool | None = None
+    generate_structures: bool = True
+
+    @model_validator(mode="after")
+    def validate_hardcore(self):
+        if self.hardcore and (self.gamemode != "survival" or self.difficulty != "hard"):
+            raise ValueError("Hardcore requiere supervivencia y dificultad difícil.")
+        return self
+
+
+class Settings(GlobalSettings, WorldOptions, extra="ignore"):
+    """Effective settings frozen at reservation time and sent to the agent."""
 
 
 class Job(BaseModel):
@@ -50,6 +74,7 @@ class AgentReport(BaseModel):
     run: UUID | None = None
     progress: Progress | None = None
     written: UUID | None = None
+    world_options: bool = False
 
 
 def transfer_size(headers: Mapping[str, str]) -> int | None:
