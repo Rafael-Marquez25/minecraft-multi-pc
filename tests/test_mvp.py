@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from ipaddress import IPv4Address, IPv4Network
+from pathlib import Path
 
 import httpx
 import pytest
@@ -130,6 +131,53 @@ def test_admin_and_user_can_download_ca_before_pairing(tmp_path, certificates):
             assert response.headers["Content-Disposition"] == 'attachment; filename="minecraft-ca.pem"'
             assert response.headers["Cache-Control"] == "no-store"
             assert response.content == ca_path.read_bytes()
+
+
+def test_local_panel_shows_local_scripts_and_versions_javascript(tmp_path, certificates):
+    app = create_app(
+        tmp_path / "coordinator", IPv4Network("127.0.0.1/32"),
+        ca_path=certificates / "ca.pem", bind=IPv4Address("127.0.0.1"),
+    )
+    with TestClient(app, base_url="https://127.0.0.1:8443") as client:
+        html = client.get("/").raise_for_status().text
+        javascript = client.get("/static/panel.js").raise_for_status().content
+        version = hashlib.sha256(javascript).hexdigest()[:16]
+        assert f'/static/panel.js?v={version}"' in html
+        assert "./scripts/deploy-local.sh pair" in html
+        assert "./scripts/deploy-agent.sh" not in html
+
+
+def test_renew_panel_certificate_preserves_the_existing_ca_and_key(tmp_path):
+    deploy = Path(__file__).resolve().parents[1] / "scripts/lib/deploy.sh"
+    subprocess.run(
+        [
+            "bash", "-eu", "-o", "pipefail", "-c",
+            '''
+source "$1"
+base=$2
+tls=$base/tls
+bind=127.0.0.1
+create_tls Test
+cp "$tls/ca.pem" "$base/original-ca.pem"
+cp "$tls/ca-key.pem" "$base/original-ca-key.pem"
+cp "$tls/panel-key.pem" "$base/original-panel-key.pem"
+openssl req -new -x509 -days 1 -key "$tls/panel-key.pem" -CA "$tls/ca.pem" \
+    -CAkey "$tls/ca-key.pem" -subj "/CN=$bind" -config /dev/null \
+    -addext "subjectAltName=IP:$bind" -out "$tls/panel.pem"
+renew_panel_certificate
+openssl x509 -in "$tls/panel.pem" -noout -checkend 2592000
+verify_panel_certificate "$tls/panel.pem"
+cmp "$tls/ca.pem" "$base/original-ca.pem"
+cmp "$tls/ca-key.pem" "$base/original-ca-key.pem"
+cmp "$tls/panel-key.pem" "$base/original-panel-key.pem"
+cp "$tls/panel.pem" "$base/renewed.pem"
+renew_panel_certificate
+cmp "$tls/panel.pem" "$base/renewed.pem"
+''',
+            "test-renewal", str(deploy), str(tmp_path),
+        ],
+        check=True, capture_output=True, text=True,
+    )
 
 
 @pytest.mark.parametrize("role", ("admin", "user"))

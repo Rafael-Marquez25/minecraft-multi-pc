@@ -63,7 +63,11 @@ fi
 url=https://$bind:$port
 check_listener
 install_project
-create_tls Local
+if [[ -d $tls ]]; then
+    renew_panel_certificate
+else
+    create_tls Local
+fi
 ensure_account
 printf '%s\n' "$port" > "$base/port.tmp"
 mv -T -- "$base/port.tmp" "$base/port"
@@ -92,13 +96,14 @@ wait_for_panel "$coordinator_pid" || die "El panel no respondió por HTTPS en $u
 printf '\nPanel: %s/\nUsuario: admin\nCA para importar en el navegador: %s/ca.pem\nLogs del panel: %s\n' \
     "$url" "$tls" "$coordinator_log"
 
+first_enrollment=no
 if [[ ! -f $state/agent.json ]]; then
     [[ -t 0 ]] || die 'Abre una terminal interactiva para registrar el agente.'
     pairing_step '1. Registrar el PC' \
         'En la web, abre «Registrar un PC Linux» y genera un código.' \
         'Pégalo en esta terminal y pulsa Intro. El código no aparece al pegarlo.'
     mcmp agent enroll --state-dir "$state" --url "$url" --ca "$tls/ca.pem"
-    show_pairing_code '2. Vincular el navegador'
+    first_enrollment=yes
 fi
 
 "$python" -I - "$data" "$state/agent.json" "$network" "$bind" <<'PY'
@@ -117,6 +122,10 @@ with store.connection() as db:
 if configured != address:
     store.set_address(agent, address)
 PY
+
+if [[ $first_enrollment == yes ]]; then
+    show_pairing_code '2. Vincular el navegador'
+fi
 
 printf '\nAcepta la EULA en «Ajustes de la partida». Antes de cerrar con Ctrl+C, usa «Detener y guardar».\n'
 setsid -- "$python" -I -m mcmp.cli agent run --state-dir "$state" --java "$java" 9>&- &

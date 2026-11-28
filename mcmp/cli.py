@@ -46,7 +46,7 @@ def parse_cli() -> argparse.Namespace:
     enroll = actions.add_parser("enroll", help="Registrar este PC con un código del panel")
     agent_options(enroll)
     enroll.add_argument("--url", required=True)
-    enroll.add_argument("--ca", type=Path, help="Certificado de la CA de pruebas")
+    enroll.add_argument("--ca", type=Path, help="Archivo PEM de la CA del coordinador")
     enroll.add_argument("--name", default=socket.gethostname()[:64])
     pair = actions.add_parser("pair", help="Mostrar un código para vincular este navegador")
     agent_options(pair)

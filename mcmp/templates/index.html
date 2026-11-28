@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Minecraft Multi-PC</title>
   <link rel="stylesheet" href="{{ url_for('static', path='panel.css') }}">
-  <script src="{{ url_for('static', path='panel.js') }}" defer></script>
+  <script src="{{ url_for('static', path='panel.js') }}?v={{ script_version }}" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -102,9 +102,11 @@
           <details id="device-enrollment">
             <summary>Registrar un PC Linux</summary>
             <div class="stack">
-              {% if agent_url and ca_available %}
-              <p class="muted">En el PC anfitrión, ejecuta este comando desde el clon y ajusta la ruta al certificado descargado.</p>
-              <code>./scripts/deploy-agent.sh --url {{ agent_url }} --ca ./minecraft-ca.pem</code>
+              {% if local_demo %}
+              <p class="muted">Usa la terminal donde está ejecutándose <code>./scripts/deploy-local.sh</code>.</p>
+              {% elif agent_url and ca_available %}
+              <p class="muted">Desde el clon del PC anfitrión, ejecuta este comando y pon la ruta al archivo PEM que descargaste.</p>
+              <code>./scripts/deploy-agent.sh --url {{ agent_url }} --ca "$HOME/Descargas/minecraft-ca.pem"</code>
               {% endif %}
               <p class="muted">Genera un código cuando el script te lo pida y pégalo en la terminal del PC.</p>
               <label class="check" data-admin-only hidden>
@@ -124,7 +126,10 @@
           <details id="device-pair">
             <summary>Vincular navegador</summary>
             <form id="pair-form" class="stack">
-              <p id="pair-help" class="muted">Pega el código que muestra el agente. Para generar otro, ejecuta <code>./scripts/deploy-agent.sh pair</code> en el PC anfitrión. En la prueba local, usa <code>./scripts/deploy-local.sh pair</code>.</p>
+              <p id="pair-help" class="muted">Pega el código que muestra el agente. Para generar otro, ejecuta
+                {% if local_demo %}<code>./scripts/deploy-local.sh pair</code> en otra terminal.
+                {% else %}<code>./scripts/deploy-agent.sh pair</code> en el PC anfitrión.{% endif %}
+              </p>
               <div>
                 <label>Código de vinculación<input name="code" maxlength="128" spellcheck="false" autocomplete="off" aria-describedby="pair-help pair-feedback" required></label>
                 <p id="pair-feedback" class="feedback device-feedback" role="status"></p>

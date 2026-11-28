@@ -36,7 +36,8 @@ cd minecraft-multi-pc
 2. Importa `.local/local/tls/ca.pem` como autoridad de confianza en el navegador
    y abre <https://127.0.0.1:8443> o la URL que indique el script. Entra como
    `admin`, abre **Registrar un PC Linux**, genera un código y pégalo en la
-   terminal cuando lo pida. El código se introduce de forma oculta.
+   terminal de `deploy-local.sh` cuando lo pida. El código se introduce de
+   forma oculta.
 3. Copia el código de vinculación que aparece en la terminal y pégalo en
    **Vincular navegador**. Para generar otro, ejecuta
    `./scripts/deploy-local.sh pair` en una segunda terminal.
@@ -47,6 +48,17 @@ cd minecraft-multi-pc
 
 Para probar también como `user`, crea la contraseña en **Cuenta user**. Abre
 otra sesión en una ventana privada y usa un código de vinculación nuevo.
+
+Para actualizar una prueba existente, detén y guarda la partida, cierra el
+script y ejecuta estos comandos desde el mismo clon.
+
+```sh
+git pull --ff-only &&
+.local/local/venv/bin/python -I -m pip install . &&
+./scripts/deploy-local.sh
+```
+
+La prueba conserva su estado en `.local/local/`.
 
 ## Servidor definitivo en la Raspberry Pi
 
@@ -147,10 +159,11 @@ El instalador firma el certificado con la CA del coordinador y copia
    scp tu_usuario@10.42.0.1:/etc/nginx/minecraft-tls/ca.pem ./minecraft-ca.pem
    ```
 
-Para renovar el certificado, vuelve a ejecutar el instalador con
-`--nginx-hostname` cuando queden 30 días o menos y aplica el cambio con
-`sudo nginx -t && sudo systemctl reload nginx`. Los agentes pueden seguir
-usando la URL directa del coordinador en `8443`.
+Para renovar el certificado de `mc.home.arpa`, vuelve a ejecutar el
+instalador con `--nginx-hostname` cuando queden 30 días o menos y aplica el
+cambio con `sudo nginx -t && sudo systemctl reload nginx`. Si el
+certificado **directo** del coordinador caducó, ejecuta primero
+`./scripts/restart-server.sh` desde el clon del servidor para renovarlo.
 
 ### Acceso por VPN con un certificado público
 
@@ -205,9 +218,11 @@ el coordinador con `--update` para instalar el paquete nuevo.
 git pull --ff-only && ./scripts/restart-server.sh --update
 ```
 
-Para reiniciar solo el coordinador, ejecuta `./scripts/restart-server.sh`.
-El script espera a que el panel responda por HTTPS. Añade `--reload-nginx`
-si también quieres validar y recargar la configuración de Nginx.
+Para reiniciar el coordinador con el paquete instalado, ejecuta
+`./scripts/restart-server.sh`. Renueva el certificado HTTPS directo si ya
+caducó o le quedan 30 días o menos, conserva la CA de los clientes y espera
+a que el panel responda por HTTPS. Añade `--reload-nginx` si también quieres
+validar y recargar la configuración de Nginx.
 
 Para preparar o renovar el certificado privado de Nginx, ejecuta también
 el instalador con `--nginx-hostname`. Si usas un certificado público,
@@ -228,10 +243,14 @@ lo conecta al coordinador que ya está funcionando en el servidor.
    del coordinador. Ajusta la IP, el puerto y la ruta al PEM si difieren.
 
    ```sh
-   ./scripts/deploy-agent.sh --url https://10.42.0.1:8443 --ca ~/Descargas/minecraft-ca.pem
+   ./scripts/deploy-agent.sh --url https://10.42.0.1:8443 \
+     --ca "$HOME/Descargas/minecraft-ca.pem"
    ```
 
-   Si guardaste el PEM en `.local/vpn-ca.pem`, puedes omitir `--ca`.
+   `--ca` recibe la ruta **al archivo PEM**. Cambia `Descargas` si el
+   navegador lo guardó en otro directorio. Si lo guardas en
+   `.local/vpn-ca.pem` dentro del clon, puedes omitir `--ca`. El registro
+   conserva la ruta al PEM, así que mantén el archivo en ese lugar.
 3. Cuando el script lo pida, genera un código en **Registrar un PC Linux**
    y pégalo en la terminal. El coordinador guarda la IPv4 VPN desde la que
    recibe el registro. Los jugadores deben poder alcanzar esa IP por el
@@ -250,6 +269,16 @@ Para los siguientes arranques ejecuta `./scripts/deploy-agent.sh`. El script
 reutiliza el registro de `.local/vpn-agent/`, incluido el que hayas hecho
 manualmente en ese directorio. Si necesitas elegir el ejecutable de Java,
 añade `--java /ruta/a/bin/java` al comando de arranque.
+
+Para actualizar un cliente instalado con el script, detén y guarda la
+partida si está activa y para el agente. Ejecuta estos comandos desde
+el mismo clon.
+
+```sh
+git pull --ff-only &&
+.local/vpn-agent/venv/bin/python -I -m pip install . &&
+./scripts/deploy-agent.sh
+```
 
 ### Servicio de usuario Linux opcional
 
@@ -279,3 +308,7 @@ y luego cierra el agente antes de activar el servicio.
 systemctl --user daemon-reload
 systemctl --user enable --now mcmp-agent
 ```
+
+Si ya tienes una unidad de una instalación manual que apunta a `.venv`,
+puedes conservarla. Al actualizar, instala el paquete en el entorno
+que usa `ExecStart` y vuelve a iniciar el servicio.

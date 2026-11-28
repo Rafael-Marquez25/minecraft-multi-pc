@@ -70,6 +70,39 @@ install_project() {
     touch -- "$base/installed"
 }
 
+sign_panel_certificate() {
+    local directory=$1 certificate=$2
+    openssl req -new -x509 -sha256 -days 365 -key "$directory/panel-key.pem" -passin pass: \
+        -CA "$directory/ca.pem" -CAkey "$directory/ca-key.pem" -config /dev/null \
+        -subj "/CN=$bind" -out "$certificate" \
+        -addext "subjectAltName=IP:$bind" \
+        -addext 'basicConstraints=critical,CA:FALSE' \
+        -addext 'keyUsage=critical,digitalSignature' \
+        -addext 'extendedKeyUsage=serverAuth'
+}
+
+verify_panel_certificate() {
+    openssl verify -purpose sslserver -verify_ip "$bind" -CAfile "$tls/ca.pem" "$1" >/dev/null
+}
+
+renew_panel_certificate() (
+    local key_pair current_key certificate
+    key_pair=$(openssl pkey -in "$tls/panel-key.pem" -passin pass: -pubout) ||
+        die "No se pudo leer la clave del panel en $tls."
+    if openssl x509 -in "$tls/panel.pem" -noout -checkend "$((30 * 24 * 60 * 60))" >/dev/null 2>&1 &&
+        verify_panel_certificate "$tls/panel.pem" 2>/dev/null &&
+        current_key=$(openssl x509 -in "$tls/panel.pem" -noout -pubkey) && [[ $key_pair == "$current_key" ]]; then
+        return
+    fi
+
+    certificate=$(mktemp "$tls/.panel-XXXXXX")
+    trap 'rm -f -- "$certificate"' EXIT
+    sign_panel_certificate "$tls" "$certificate"
+    verify_panel_certificate "$certificate"
+    mv -T -- "$certificate" "$tls/panel.pem"
+    printf 'Certificado HTTPS del coordinador renovado con la misma CA.\n'
+)
+
 create_tls() (
     if [[ ! -e $tls ]]; then
         local staging
@@ -82,20 +115,10 @@ create_tls() (
             -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
             -addext 'keyUsage=critical,keyCertSign,cRLSign'
         openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out panel-key.pem
-        openssl req -new -key panel-key.pem -out panel.csr -subj "/CN=$bind" -config /dev/null
-        cat > panel.ext <<EOF
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature
-extendedKeyUsage=serverAuth
-subjectAltName=IP:$bind
-EOF
-        openssl x509 -req -in panel.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
-            -sha256 -days 365 -extfile panel.ext -out panel.pem
-        rm -- panel.csr panel.ext ca.srl
+        sign_panel_certificate . panel.pem
         mv -T -- "$staging" "$tls"
     fi
-    [[ -s $tls/panel-key.pem ]] &&
-        openssl verify -purpose sslserver -verify_ip "$bind" -CAfile "$tls/ca.pem" "$tls/panel.pem" >/dev/null ||
+    [[ -s $tls/panel-key.pem ]] && verify_panel_certificate "$tls/panel.pem" ||
         die "Los certificados en $tls no son válidos para $bind."
 )
 

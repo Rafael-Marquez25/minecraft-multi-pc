@@ -14,6 +14,7 @@ reload_nginx=no
 
 usage() {
     printf 'Uso: %s [--update] [--reload-nginx]\n' "$0"
+    printf '  Renueva el certificado directo si va a caducar, conservando la CA.\n'
     printf '  --update        Instala el código del clon antes de reiniciar.\n'
     printf '  --reload-nginx  Valida y recarga Nginx después del reinicio.\n'
 }
@@ -29,7 +30,7 @@ while (($#)); do
 done
 
 (( EUID != 0 )) || die 'Ejecuta el script como el usuario que instaló el coordinador.'
-require_tools curl flock systemctl sudo
+require_tools curl flock openssl systemctl sudo
 [[ -x $python && -s $tls/ca.pem ]] || die 'Ejecuta el script desde el clon donde está desplegado el coordinador.'
 lock_deployment
 
@@ -41,15 +42,21 @@ prefix=":$(unit_argument "$python") -I -m mcmp.cli coordinator serve --data-dir 
     die "$service usa otro clon o una unidad personalizada. Revisa 'systemctl cat $service'."
 
 arguments=${exec_start#"$prefix"}
-endpoint_pattern='^--bind ([0-9.]+) --network [0-9./]+ --port ([0-9]+) --cert '
+endpoint_pattern='^--bind ([0-9.]+) --network [0-9./]+ --port ([0-9]+) '
 [[ $arguments =~ $endpoint_pattern ]] ||
     die "No se pudo leer la IP y el puerto de $service."
-url=https://${BASH_REMATCH[1]}:${BASH_REMATCH[2]}
+bind=${BASH_REMATCH[1]}
+url=https://$bind:${BASH_REMATCH[2]}
+tls_arguments=${arguments:${#BASH_REMATCH[0]}}
+[[ $tls_arguments == "--cert $(unit_argument "$tls/panel.pem") --key $(unit_argument "$tls/panel-key.pem")" ]] ||
+    die "$service usa otros archivos TLS. Revisa 'systemctl cat $service'."
 
 sudo -v
 if [[ $reload_nginx == yes ]]; then
     sudo nginx -t || die 'Corrige la configuración de Nginx antes de reintentar.'
 fi
+
+renew_panel_certificate
 
 if [[ $update == yes ]]; then
     "$python" -I -m pip --disable-pip-version-check install "$repo" ||

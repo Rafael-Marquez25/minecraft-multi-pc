@@ -99,11 +99,14 @@ def create_app(
 ) -> FastAPI:
     store = Store(directory, network)
     ca_certificate = load_ca_certificate(ca_path) if ca_path is not None else None
+    local_demo = bind is not None and bind.is_loopback and network.is_loopback
     agent_url = f"https://{bind}:{port}" if bind is not None else None
+    static = HERE / "static"
+    script_version = hashlib.sha256((static / "panel.js").read_bytes()).hexdigest()[:16]
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store = store
     templates = Jinja2Templates(directory=HERE / "templates")
-    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    app.mount("/static", StaticFiles(directory=static), name="static")
 
     login_attempts = defaultdict(deque)
     login_lock = Lock()
@@ -177,7 +180,10 @@ def create_app(
     def index(request: Request):
         return templates.TemplateResponse(
             request=request, name="index.html",
-            context={"ca_available": ca_certificate is not None, "agent_url": agent_url},
+            context={
+                "ca_available": ca_certificate is not None, "agent_url": agent_url,
+                "local_demo": local_demo, "script_version": script_version,
+            },
         )
 
     @app.get(f"{API_PREFIX}/ca-certificate")
