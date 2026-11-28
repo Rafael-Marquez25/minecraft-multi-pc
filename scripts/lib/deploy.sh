@@ -23,7 +23,7 @@ require_java() {
 lock_deployment() {
     mkdir -p -- "$base"
     exec 9>"$base/deploy.lock"
-    flock -n 9 || die 'Ya hay un despliegue en marcha en este directorio.'
+    flock -n 9 || die "${1:-Ya hay un despliegue en marcha en este directorio.}"
 }
 
 parse_port() {

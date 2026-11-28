@@ -224,7 +224,7 @@ Si vienes de la versión con una sola partida, el coordinador la añade al
 catálogo como **Mundo actual**, con su configuración y su última copia.
 Actualiza también los agentes antes de iniciar una partida con el selector.
 Usa el mismo directorio de estado de cada equipo para conservar el registro
-y las vinculaciones.
+y las vinculaciones. [Actualizar el agente](#actualizar-el-agente)
 
 Para reiniciar el coordinador con el paquete instalado, ejecuta
 `./scripts/restart-server.sh`. Renueva el certificado HTTPS directo si ya
@@ -319,15 +319,21 @@ reutiliza el registro de `.local/vpn-agent/`, incluido el que hayas hecho
 manualmente en ese directorio. Si necesitas elegir el ejecutable de Java,
 añade `--java /ruta/a/bin/java` al comando de arranque.
 
-Para actualizar un cliente instalado con el script, detén y guarda la
-partida si está activa y para el agente. Ejecuta estos comandos desde
-el mismo clon.
+### Actualizar el agente
+
+Si el PC está alojando una partida, pulsa **Detener y guardar** y espera la
+confirmación de la copia. Cierra el agente con `Ctrl+C` y ejecuta desde el
+mismo clon.
 
 ```sh
 git pull --ff-only &&
-.local/vpn-agent/venv/bin/python -I -m pip install . &&
-./scripts/deploy-agent.sh
+./scripts/deploy-agent.sh --update
 ```
+
+El script instala el código del clon en el entorno existente y vuelve a
+arrancar el agente en primer plano. Conserva el registro, la CA y las
+vinculaciones. Puedes añadir `--java /ruta/a/bin/java` si usas un ejecutable
+de Java específico.
 
 ### Servicio de usuario Linux opcional
 
@@ -356,6 +362,17 @@ y luego cierra el agente antes de activar el servicio.
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now mcmp-agent
+```
+
+Para actualizar el agente instalado por el script y gestionado por systemd,
+espera a que se confirme el guardado si el PC está alojando una partida y
+ejecuta desde el mismo clon.
+
+```sh
+git pull --ff-only &&
+systemctl --user stop mcmp-agent &&
+./scripts/deploy-agent.sh --update --no-start &&
+systemctl --user start mcmp-agent
 ```
 
 Si ya tienes una unidad de una instalación manual que apunta a `.venv`,
